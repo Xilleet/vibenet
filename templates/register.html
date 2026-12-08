@@ -1,0 +1,47 @@
+{% extends 'base.html' %}
+
+{% block title %}Регистрация · VibeNet{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto">
+    <div class="bg-white rounded-xl shadow-sm p-6">
+        <h1 class="text-xl font-bold mb-1">Регистрация</h1>
+        <p class="text-sm text-gray-500 mb-4">Создайте аккаунт за минуту.</p>
+
+        {% if error %}
+        <div class="bg-red-50 border border-red-200 text-red-700 text-sm rounded-md px-3 py-2 mb-4">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        <form action="{{ url_for('register') }}" method="post" class="space-y-3">
+            <div>
+                <label class="block text-sm font-medium mb-1">Никнейм</label>
+                <input type="text" name="username" required autofocus
+                       class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]"
+                       placeholder="ivan_92">
+                <p class="text-xs text-gray-400 mt-1">Латиница, без пробелов. Будет в URL вашей страницы.</p>
+            </div>
+            <div>
+                <label class="block text-sm font-medium mb-1">Имя и фамилия</label>
+                <input type="text" name="full_name" required
+                       class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]"
+                       placeholder="Иван Петров">
+            </div>
+            <div>
+                <label class="block text-sm font-medium mb-1">Пароль</label>
+                <input type="password" name="password" required
+                       class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]"
+                       placeholder="минимум 4 символа">
+            </div>
+            <button type="submit" class="w-full bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-md transition">
+                Зарегистрироваться
+            </button>
+        </form>
+
+        <p class="text-sm text-gray-500 mt-4 text-center">
+            Уже есть аккаунт? <a href="{{ url_for('login') }}" class="text-[#0077FF] hover:underline">Войти</a>
+        </p>
+    </div>
+</div>
+{% endblock %}

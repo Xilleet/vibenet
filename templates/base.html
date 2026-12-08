@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}VibeNet{% endblock %}</title>
+    <!-- Tailwind через CDN — никаких npm, стили работают сразу -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #EDEEF0; }
+    </style>
+</head>
+<body class="font-sans text-gray-900">
+    <!-- Шапка как у классического ВК -->
+    <header class="bg-[#0077FF] text-white shadow-md">
+        <div class="max-w-5xl mx-auto px-4 py-3 flex items-center gap-6">
+            <a href="{{ url_for('feed') }}" class="text-2xl font-bold tracking-tight">VibeNet</a>
+            <input type="text" placeholder="Поиск..." class="flex-1 max-w-md bg-white/20 placeholder-white/70 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:bg-white/30">
+            <nav class="ml-auto flex items-center gap-4 text-sm">
+                <a href="{{ url_for('feed') }}" class="hover:underline">Лента</a>
+                {% if current_user %}
+                <a href="{{ url_for('profile', username=current_user['username']) }}" class="hover:underline">Моя страница</a>
+                <!-- logout — POST, не GET. Так делает большинство сайтов:
+                     GET-запрос не должен менять состояние (выход = смена состояния). -->
+                <form action="{{ url_for('logout') }}" method="post" class="inline">
+                    <button type="submit" class="hover:underline">Выйти</button>
+                </form>
+                {% else %}
+                <a href="{{ url_for('login') }}" class="hover:underline">Войти</a>
+                <a href="{{ url_for('register') }}" class="bg-white text-[#0077FF] px-3 py-1 rounded-md hover:bg-white/90">Регистрация</a>
+                {% endif %}
+            </nav>
+        </div>
+    </header>
+
+    <!-- Основной контент страницы -->
+    <main class="max-w-5xl mx-auto px-4 py-6">
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

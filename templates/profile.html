@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ user.full_name }} · VibeNet{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-4">
+    <!-- Шапка профиля: синяя полоса + аватар + имя -->
+    <section class="bg-white rounded-xl shadow-sm overflow-hidden">
+        <div class="h-24 bg-[#0077FF]"></div>
+        <div class="px-4 pb-4 -mt-10 flex items-end gap-4">
+            <div class="w-20 h-20 rounded-full bg-[#0077FF] text-white flex items-center justify-center text-2xl font-semibold border-4 border-white">
+                {{ user.full_name[0] }}
+            </div>
+            <div class="pb-2">
+                <h1 class="text-xl font-bold">{{ user.full_name }}</h1>
+                <p class="text-xs text-gray-500">@{{ user.username }} · на VibeNet с {{ user.created_at[:10] }}</p>
+            </div>
+        </div>
+        {% if user.bio %}
+        <p class="px-4 pb-4 text-sm text-gray-700">{{ user.bio }}</p>
+        {% endif %}
+    </section>
+
+    <!-- Стена пользователя -->
+    <section class="bg-white rounded-xl shadow-sm p-4">
+        <h2 class="font-medium text-sm mb-3">Стена</h2>
+        <div class="space-y-3">
+            {% for post in posts %}
+            <article class="border-b border-gray-100 pb-3 last:border-0">
+                <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content }}</p>
+                <div class="text-xs text-gray-400 mt-1">{{ post.created_at }}</div>
+            </article>
+            {% else %}
+            <p class="text-sm text-gray-500 text-center py-4">На стене пока пусто.</p>
+            {% endfor %}
+        </div>
+    </section>
+</div>
+{% endblock %}
