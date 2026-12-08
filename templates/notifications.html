@@ -1,0 +1,46 @@
+{% extends 'base.html' %}
+
+{% block title %}Уведомления · VibeNet{% endblock %}
+
+{% block content %}
+<div class="bg-white rounded-xl shadow-sm p-4">
+    <h1 class="text-xl font-bold mb-4">Уведомления</h1>
+
+    <div class="divide-y divide-gray-100">
+        {% for n in items %}
+        <div class="flex items-start gap-3 py-3 px-2 -mx-2 rounded-lg {% if not n.is_read %}bg-[#0077FF]/5{% endif %}">
+            {% with av_user=n, av_size='w-10 h-10 text-sm' %}
+            {% include '_avatar.html' %}
+            {% endwith %}
+            <div class="min-w-0 flex-1 text-sm">
+                <p>
+                    <a href="{{ url_for('profile', username=n.actor_username) }}"
+                       class="font-medium hover:text-[#0077FF]">{{ n.full_name }}</a>
+                    {% if n.kind == 'like' %}
+                        понравилась ваша
+                        <a href="{{ url_for('post_detail', post_id=n.post_id) }}"
+                           class="text-[#0077FF] hover:underline">запись</a>
+                    {% elif n.kind == 'comment' %}
+                        оставил(а) комментарий к вашей
+                        <a href="{{ url_for('post_detail', post_id=n.post_id) }}"
+                           class="text-[#0077FF] hover:underline">записи</a>
+                    {% elif n.kind == 'friend_request' %}
+                        хочет добавить вас в друзья ·
+                        <a href="{{ url_for('friends_list', username=current_user['username']) }}"
+                           class="text-[#0077FF] hover:underline">посмотреть заявки</a>
+                    {% elif n.kind == 'friend_accept' %}
+                        принял(а) вашу заявку в друзья
+                    {% endif %}
+                </p>
+                {% if n.post_content %}
+                <p class="text-xs text-gray-500 mt-0.5 truncate">«{{ n.post_content }}»</p>
+                {% endif %}
+                <p class="text-xs text-gray-400 mt-0.5">{{ n.created_at | short_dt }}</p>
+            </div>
+        </div>
+        {% else %}
+        <p class="text-sm text-gray-500 text-center py-6">Уведомлений пока нет.</p>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}

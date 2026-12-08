@@ -1,0 +1,22 @@
+<div id="nav-poller"
+     hx-get="{{ url_for('nav_poll', sig=nav_sig) }}"
+     hx-trigger="every 5s"
+     hx-swap="outerHTML"></div>
+
+<span id="badge-friends" hx-swap-oob="outerHTML">
+    {% if incoming_requests %}
+    <span class="bg-[#0077FF] text-white text-xs font-medium px-1.5 py-0.5 rounded-full">{{ incoming_requests }}</span>
+    {% endif %}
+</span>
+
+<span id="badge-notifications" hx-swap-oob="outerHTML">
+    {% if unread_notifications %}
+    <span class="bg-[#0077FF] text-white text-xs font-medium px-1.5 py-0.5 rounded-full">{{ unread_notifications }}</span>
+    {% endif %}
+</span>
+
+<span id="badge-messages" hx-swap-oob="outerHTML">
+    {% if unread_messages %}
+    <span class="bg-[#0077FF] text-white text-xs font-medium px-1.5 py-0.5 rounded-full">{{ unread_messages }}</span>
+    {% endif %}
+</span>

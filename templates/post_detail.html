@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+
+{% block title %}Запись · {{ post.full_name }} · VibeNet{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+    <div>
+        <a href="{{ url_for('feed') }}" class="text-sm text-[#0077FF] hover:underline">&larr; Вернуться в ленту</a>
+    </div>
+    {% include '_post.html' %}
+</div>
+{% endblock %}

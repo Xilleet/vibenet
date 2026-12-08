@@ -1,0 +1,29 @@
+<form hx-post="{{ url_for('edit_post', post_id=post.id) }}"
+      hx-target="#post-body-{{ post.id }}"
+      hx-swap="innerHTML"
+      class="space-y-2">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% if error %}
+    <p class="text-xs text-red-600">{{ error }}</p>
+    {% endif %}
+    <textarea name="content" rows="3"
+              class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF] resize-none">{{ content if content is defined else post.content }}</textarea>
+    <div class="flex items-center gap-2">
+        <button type="submit"
+                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">
+            Сохранить
+        </button>
+        <button type="button"
+                hx-get="{{ url_for('post_body', post_id=post.id) }}"
+                hx-target="#post-body-{{ post.id }}"
+                hx-swap="innerHTML"
+                class="text-xs text-gray-500 hover:underline px-2 py-1.5">
+            Отмена
+        </button>
+    </div>
+    {% if post.image_path %}
+    <img src="{{ url_for('static', filename=post.image_path) }}"
+         alt="Изображение к посту"
+         class="mt-2 rounded-lg max-h-96 w-auto object-contain border border-gray-100 opacity-75">
+    {% endif %}
+</form>

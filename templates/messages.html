@@ -1,0 +1,77 @@
+{% extends 'base.html' %}
+
+{% block title %}{% if partner %}{{ partner.full_name }} · Мессенджер{% else %}Мессенджер{% endif %} · VibeNet{% endblock %}
+
+{% block content %}
+<div class="bg-white rounded-xl shadow-sm overflow-hidden grid grid-cols-1 md:grid-cols-[240px_1fr] h-[75vh]">
+    <!-- Левая колонка: список диалогов -->
+    <aside class="border-r border-gray-100 overflow-y-auto {% if partner %}hidden md:block{% endif %}">
+        <div class="px-4 py-3 border-b border-gray-100 font-medium text-sm">Диалоги</div>
+        <div class="divide-y divide-gray-100">
+            {% for d in dialogs %}
+            <a href="{{ url_for('chat', username=d.username) }}"
+               class="flex items-center gap-2.5 px-3 py-2.5 hover:bg-gray-50 transition {% if partner and partner['id'] == d.id %}bg-[#0077FF]/5{% endif %}">
+                {% with av_user=d, av_size='w-10 h-10 text-sm' %}
+                {% include '_avatar.html' %}
+                {% endwith %}
+                <div class="min-w-0 flex-1">
+                    <div class="flex items-center justify-between gap-1">
+                        <span class="text-sm font-medium truncate">{{ d.full_name }}</span>
+                        {% if d.unread_count %}
+                        <span class="bg-[#0077FF] text-white text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0">{{ d.unread_count }}</span>
+                        {% endif %}
+                    </div>
+                    <p class="text-xs text-gray-500 truncate">
+                        {% if d.last_sender_id == current_user['id'] %}Вы: {% endif %}{{ d.last_content }}
+                    </p>
+                </div>
+            </a>
+            {% else %}
+            <p class="p-4 text-xs text-gray-400 text-center">
+                Диалогов пока нет. Откройте профиль любого пользователя и нажмите «Написать сообщение».
+            </p>
+            {% endfor %}
+        </div>
+    </aside>
+
+    <!-- Правая колонка: активный чат -->
+    <section class="flex flex-col min-h-0 {% if not partner %}hidden md:flex{% endif %}">
+        {% if partner %}
+        <header class="px-4 py-2.5 border-b border-gray-100 flex items-center gap-3 shrink-0">
+            <a href="{{ url_for('messages_inbox') }}" class="md:hidden text-sm text-[#0077FF] hover:underline">&larr;</a>
+            {% with av_user=partner, av_size='w-8 h-8 text-xs' %}
+            {% include '_avatar.html' %}
+            {% endwith %}
+            <div class="min-w-0">
+                <a href="{{ url_for('profile', username=partner.username) }}"
+                   class="text-sm font-medium hover:text-[#0077FF] block truncate">{{ partner.full_name }}</a>
+                <span class="text-xs text-gray-400">@{{ partner.username }}</span>
+            </div>
+        </header>
+
+        <!-- Лента сообщений: flex-col-reverse держит скролл внизу без JS,
+             а hx-trigger="every 3s" подтягивает новые сообщения от собеседника. -->
+        {% include '_messages_thread.html' %}
+
+        <form hx-post="{{ url_for('chat', username=partner.username) }}"
+              hx-target="#chat-thread"
+              hx-swap="outerHTML"
+              hx-on::after-request="if(event.detail.successful) this.reset()"
+              class="p-3 border-t border-gray-100 flex gap-2 shrink-0">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="text" name="content" required maxlength="2000" autocomplete="off" autofocus
+                   placeholder="Напишите сообщение..."
+                   class="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">
+            <button type="submit"
+                    class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-md transition">
+                Отправить
+            </button>
+        </form>
+        {% else %}
+        <div class="flex-1 flex items-center justify-center p-6 text-center text-sm text-gray-400">
+            Выберите диалог слева или откройте профиль человека, чтобы написать ему.
+        </div>
+        {% endif %}
+    </section>
+</div>
+{% endblock %}

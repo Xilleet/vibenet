@@ -34,7 +34,15 @@
             <div class="min-w-0">
                 <p class="text-xs">
                     <a href="{{ url_for('profile', username=c.username) }}" class="font-medium hover:text-[#0077FF]">{{ c.full_name }}</a>
-                    <span class="text-gray-400 ml-1">{{ c.created_at }}</span>
+                    <span class="text-gray-400 ml-1">{{ c.created_at | short_dt }}</span>
+                    {% if current_user and (current_user['id'] == c.user_id or current_user['id'] == post_owner_id) %}
+                    <button type="button"
+                            hx-post="{{ url_for('delete_comment', comment_id=c.id) }}"
+                            hx-target="#comments-{{ post_id }}"
+                            hx-swap="innerHTML settle:150ms"
+                            hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                            class="text-gray-400 hover:text-red-600 ml-2 transition">удалить</button>
+                    {% endif %}
                 </p>
                 <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ c.content }}</p>
             </div>

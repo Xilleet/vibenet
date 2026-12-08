@@ -1,0 +1,8 @@
+{% if post.content %}
+<p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content }}</p>
+{% endif %}
+{% if post.image_path %}
+<img src="{{ url_for('static', filename=post.image_path) }}"
+     alt="Изображение к посту"
+     class="mt-3 rounded-lg max-h-96 w-auto object-contain border border-gray-100">
+{% endif %}

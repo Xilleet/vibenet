@@ -27,8 +27,18 @@ import os
 import secrets
 from datetime import datetime
 
-from flask import Flask, abort, g, redirect, render_template, request, session, url_for
-from PIL import Image, UnidentifiedImageError
+from flask import (
+    Flask,
+    abort,
+    flash,
+    g,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from db import close_db, get_db
@@ -44,7 +54,7 @@ app.secret_key = os.environ.get('SECRET_KEY', 'vibenet-dev-secret-change-this-in
 # Потолок тела ЛЮБОГО запроса (не только файлов): Werkzeug сравнивает
 # Content-Length и отбивает лишнее кодом 413 ещё ДО того, как данные
 # начнут читаться — серверу не придётся жрать гигабайт от «вежливого» клиента.
-app.config['MAX_CONTENT_LENGTH'] = 4 * 1024 * 1024  # 4 МБ
+app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024  # 6 МБ
 
 # Один запрос — одно соединение с БД: get_db() кэширует его в flask.g,
 # а в конце запроса Flask сам вызывает close_db() (даже при исключении).
@@ -65,6 +75,8 @@ COMMENTS_MAX_LEN = 2000
 ALLOWED_AVATAR_EXTS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 MAX_AVATAR_BYTES = 2 * 1024 * 1024   # 2 МБ на файл
 AVATAR_SIZE = 256                    # центр-кроп до 256x256 JPEG
+MAX_POST_IMAGE_BYTES = 4 * 1024 * 1024  # 4 МБ на картинку поста
+POST_IMAGE_MAX_SIDE = 1200              # сжимаем длинную сторону до 1200px
 
 # Редактирование профиля: потолки длин имени и bio. Двойная проверка —
 # та же, что у комментариев: maxlength в инпутах останавливает людей,
@@ -119,18 +131,56 @@ def friendship_state(conn, viewer_id, other_id):
         return 'friends'
     return 'outgoing' if row['requester_id'] == viewer_id else 'incoming'
 
+def _nav_counts(user_id):
+    """Одним SQL-запросом забирает 3 счётчика для левого меню."""
+    row = get_db().execute('''
+        SELECT
+            (SELECT COUNT(*) FROM friendships
+             WHERE addressee_id = ? AND status = 'pending'),
+            (SELECT COUNT(*) FROM notifications
+             WHERE user_id = ? AND is_read = 0),
+            (SELECT COUNT(*) FROM messages
+             WHERE receiver_id = ? AND is_read = 0)
+    ''', (user_id, user_id, user_id)).fetchone()
+    return row[0], row[1], row[2]
+
+
 @app.context_processor
 def inject_current_user():
-    """Делает current_user() и число входящих заявок доступными во ВСЕХ шаблонах."""
+    """Делает current_user() и счётчики меню доступными во ВСЕХ шаблонах."""
     user = current_user()
-    incoming_requests = 0
     if user:
-        incoming_requests = get_db().execute(
-            "SELECT COUNT(*) FROM friendships "
-            "WHERE addressee_id = ? AND status = 'pending'",
-            (user['id'],)
-        ).fetchone()[0]
-    return {'current_user': user, 'incoming_requests': incoming_requests}
+        incoming, unread_notif, unread_msg = _nav_counts(user['id'])
+    else:
+        incoming, unread_notif, unread_msg = 0, 0, 0
+    return {
+        'current_user': user,
+        'incoming_requests': incoming,
+        'unread_notifications': unread_notif,
+        'unread_messages': unread_msg,
+        'nav_sig': f'{incoming}-{unread_notif}-{unread_msg}',
+    }
+
+
+@app.route('/nav-poll')
+def nav_poll():
+    """Тихий опрос бейджей меню: если ничего не изменилось — 204 без перерисовки."""
+    user = current_user()
+    if not user:
+        return '', 204
+
+    incoming, unread_notif, unread_msg = _nav_counts(user['id'])
+    new_sig = f'{incoming}-{unread_notif}-{unread_msg}'
+    if request.args.get('sig') == new_sig:
+        return '', 204
+
+    return render_template(
+        '_nav_poll.html',
+        incoming_requests=incoming,
+        unread_notifications=unread_notif,
+        unread_messages=unread_msg,
+        nav_sig=new_sig,
+    )
 
 @app.context_processor
 def inject_csrf():
@@ -157,6 +207,28 @@ def plural_filter(n, one, few, many):
         return few
     return many
 
+MONTHS_RU = (
+    '', 'янв', 'фев', 'мар', 'апр', 'май', 'июн',
+    'июл', 'авг', 'сен', 'окт', 'ноя', 'дек',
+)
+
+
+@app.template_filter('short_dt')
+def short_dt_filter(iso_str):
+    """2026-12-08T17:06:04 -> 'сегодня в 17:06' / '8 дек в 17:06'."""
+    if not iso_str:
+        return ''
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return iso_str
+    month = MONTHS_RU[dt.month]
+    now = datetime.now()
+    if dt.year != now.year:
+        return f'{dt.day} {month} {dt.year}'
+    if dt.date() == now.date():
+        return f'сегодня в {dt:%H:%M}'
+    return f'{dt.day} {month} в {dt:%H:%M}'
 
 # ---------------------------------------------------------------------------
 # CSRF-защита
@@ -241,24 +313,151 @@ def feed():
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab
     )
 
+def _save_post_image(file):
+    """Проверяет, поворачивает по EXIF и сжимает картинку поста до 1200px."""
+    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+    if ext not in ALLOWED_AVATAR_EXTS:
+        return None, ('Разрешены только картинки: '
+                      + ', '.join(sorted(ALLOWED_AVATAR_EXTS)))
+
+    file.seek(0, 2)
+    if file.tell() > MAX_POST_IMAGE_BYTES:
+        return None, f'Картинка больше {MAX_POST_IMAGE_BYTES // (1024 * 1024)} МБ'
+
+    file.seek(0)
+    try:
+        img = Image.open(file)
+        img.load()
+    except (UnidentifiedImageError, OSError):
+        return None, 'Файл не похож на картинку'
+
+    # Поправляем поворот по EXIF (частая беда фото с телефонов)
+    img = ImageOps.exif_transpose(img)
+    # Сжимаем с сохранением пропорций, не растягивая маленькие
+    img.thumbnail((POST_IMAGE_MAX_SIDE, POST_IMAGE_MAX_SIDE))
+    img = img.convert('RGB')
+
+    name = f'{secrets.token_hex(16)}.jpg'
+    dir_path = os.path.join(app.static_folder, 'uploads', 'posts')
+    os.makedirs(dir_path, exist_ok=True)
+    img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
+    return f'uploads/posts/{name}', None
+
 
 @app.route('/post', methods=['POST'])
 def create_post():
-    """Создаёт пост от имени текущего пользователя.
-    Если не залогинен — отправляет на страницу входа."""
+    """Создаёт пост (текст, картинка или оба) из ленты или со своей стены."""
     user = current_user()
     if not user:
         return redirect(url_for('login'))
 
+    next_page = request.form.get('next')
+    back_url = (
+        url_for('profile', username=user['username'])
+        if next_page == 'profile'
+        else url_for('feed')
+    )
+
     content = request.form.get('content', '').strip()
-    if content:
+    file = request.files.get('image')
+    image_path = None
+
+    if file and file.filename:
+        image_path, error = _save_post_image(file)
+        if error:
+            flash(error)
+            return redirect(back_url)
+
+    if content or image_path:
         conn = get_db()
         conn.execute(
-            'INSERT INTO posts (user_id, content, created_at) '
-            'VALUES (?, ?, ?)',
-            (user['id'], content, datetime.now().isoformat(timespec='seconds'))
+            'INSERT INTO posts (user_id, content, image_path, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            (user['id'], content, image_path,
+             datetime.now().isoformat(timespec='seconds'))
         )
         conn.commit()
+    return redirect(back_url)
+
+
+@app.route('/post/<int:post_id>/body')
+def post_body(post_id):
+    """Возвращает обычное содержимое поста (при нажатии «Отмена» в редакторе)."""
+    post = get_db().execute(
+        'SELECT * FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+    return render_template('_post_body.html', post=post)
+
+
+@app.route('/post/<int:post_id>/edit', methods=['GET', 'POST'])
+def edit_post(post_id):
+    """Inline-редактирование своего поста (HTMX)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT * FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+    if post['user_id'] != user['id']:
+        abort(403)
+
+    if request.method == 'POST':
+        content = request.form.get('content', '').strip()
+        if not content and not post['image_path']:
+            return render_template(
+                '_post_edit.html', post=post, content=content,
+                error='Пост без картинки не может быть пустым',
+            )
+        conn.execute(
+            'UPDATE posts SET content = ? WHERE id = ?', (content, post_id)
+        )
+        conn.commit()
+        post = conn.execute(
+            'SELECT * FROM posts WHERE id = ?', (post_id,)
+        ).fetchone()
+        return render_template('_post_body.html', post=post)
+
+    return render_template('_post_edit.html', post=post)
+
+
+@app.route('/post/<int:post_id>/delete', methods=['POST'])
+def delete_post(post_id):
+    """Удаление своего поста: сначала лайки и комменты (FK!), потом пост и картинка."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT * FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+    if post['user_id'] != user['id']:
+        abort(403)
+
+    # В likes и comments нет ON DELETE CASCADE, а PRAGMA foreign_keys = ON включён —
+    # поэтому дочерние записи сносим явно до удаления самого поста.
+    conn.execute('DELETE FROM likes WHERE post_id = ?', (post_id,))
+    conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
+    conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
+    conn.execute('DELETE FROM posts WHERE id = ?', (post_id,))
+    conn.commit()
+
+    if post['image_path']:
+        try:
+            os.remove(os.path.join(app.static_folder, post['image_path']))
+        except OSError:
+            pass
+
+    if request.headers.get('HX-Request'):
+        return ''
     return redirect(url_for('feed'))
 
 # ---------------------------------------------------------------------------
@@ -366,7 +565,7 @@ def toggle_like(post_id):
 
     conn = get_db()
     post = conn.execute(
-        'SELECT id FROM posts WHERE id = ?', (post_id,)
+        'SELECT id, user_id FROM posts WHERE id = ?', (post_id,)
     ).fetchone()
     if not post:
         abort(404)
@@ -387,6 +586,7 @@ def toggle_like(post_id):
             (user['id'], post_id,
              datetime.now().isoformat(timespec='seconds'))
         )
+        _notify(conn, post['user_id'], user['id'], 'like', post_id)
     conn.commit()
 
     # Свежее состояние для фрагмента — одним запросом.
@@ -432,7 +632,7 @@ def post_comments(post_id):
     сверху вниз естественно."""
     conn = get_db()
     post = conn.execute(
-        'SELECT id FROM posts WHERE id = ?', (post_id,)
+        'SELECT id, user_id FROM posts WHERE id = ?', (post_id,)
     ).fetchone()
     if not post:
         abort(404)
@@ -466,6 +666,7 @@ def post_comments(post_id):
                 (user['id'], post_id, content,
                  datetime.now().isoformat(timespec='seconds'))
             )
+            _notify(conn, post['user_id'], user['id'], 'comment', post_id)
             conn.commit()
         # пустой content молча пропускается — как и в create_post
 
@@ -478,9 +679,46 @@ def post_comments(post_id):
     ''', (post_id,)).fetchall()
 
     return render_template(
-        '_post_comments.html', post_id=post_id, comments=comments, error=error
+        '_post_comments.html', post_id=post_id,
+        post_owner_id=post['user_id'], comments=comments, error=error,
     )
 
+@app.route('/comment/<int:comment_id>/delete', methods=['POST'])
+def delete_comment(comment_id):
+    """Удалить комментарий может его автор или владелец поста (HTMX)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    comment = conn.execute(
+        'SELECT id, user_id, post_id FROM comments WHERE id = ?',
+        (comment_id,)
+    ).fetchone()
+    if not comment:
+        abort(404)
+
+    post = conn.execute(
+        'SELECT id, user_id FROM posts WHERE id = ?', (comment['post_id'],)
+    ).fetchone()
+    if user['id'] not in (comment['user_id'], post['user_id']):
+        abort(403)
+
+    conn.execute('DELETE FROM comments WHERE id = ?', (comment_id,))
+    conn.commit()
+
+    comments = conn.execute('''
+        SELECT comments.*, users.username, users.full_name, users.avatar_path
+        FROM comments
+        JOIN users ON comments.user_id = users.id
+        WHERE comments.post_id = ?
+        ORDER BY comments.created_at ASC, comments.id ASC
+    ''', (post['id'],)).fetchall()
+
+    return render_template(
+        '_post_comments.html', post_id=post['id'],
+        post_owner_id=post['user_id'], comments=comments, error=None,
+    )
 
 # ---------------------------------------------------------------------------
 # Аватарки
@@ -725,6 +963,7 @@ def friend_toggle(username):
             (user['id'], target['id'],
              datetime.now().isoformat(timespec='seconds'))
         )
+        _notify(conn, target['id'], user['id'], 'friend_request')
         conn.commit()
     elif state in ('outgoing', 'friends'):
         # Универсальный DELETE в обе стороны: отменить можно только СВОЮ
@@ -765,11 +1004,13 @@ def friend_accept(username):
     if target['id'] == user['id']:
         abort(403)
 
-    conn.execute(
+    cur = conn.execute(
         "UPDATE friendships SET status = 'accepted' "
         'WHERE requester_id = ? AND addressee_id = ? AND status = ?',
         (target['id'], user['id'], 'pending')
     )
+    if cur.rowcount > 0:
+        _notify(conn, target['id'], user['id'], 'friend_accept')
     conn.commit()
 
     if request.headers.get('HX-Request'):
@@ -883,7 +1124,7 @@ def profile(username):
     viewer_id = current_user()['id'] if current_user() else 0
 
     posts = conn.execute('''
-        SELECT posts.*, users.avatar_path,
+        SELECT posts.*, users.username, users.full_name, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
                EXISTS (
@@ -914,6 +1155,183 @@ def profile(username):
         friend_state=friendship_state(conn, viewer_id, user['id']),
     )
 
+# ---------------------------------------------------------------------------
+# Уведомления и страница одного поста
+# ---------------------------------------------------------------------------
+
+def _notify(conn, user_id, actor_id, kind, post_id=None):
+    """Пишет уведомление, игнорируя свои действия под своими же постами."""
+    if user_id == actor_id:
+        return
+    # На случай «лайкнул -> снял -> снова лайкнул» не плодим дубликаты
+    if kind in ('like', 'friend_request'):
+        conn.execute(
+            'DELETE FROM notifications '
+            'WHERE user_id = ? AND actor_id = ? AND kind = ? AND post_id IS ?',
+            (user_id, actor_id, kind, post_id)
+        )
+    conn.execute(
+        'INSERT INTO notifications (user_id, actor_id, kind, post_id, is_read, created_at) '
+        'VALUES (?, ?, ?, ?, 0, ?)',
+        (user_id, actor_id, kind, post_id,
+         datetime.now().isoformat(timespec='seconds'))
+    )
+
+
+@app.route('/post/<int:post_id>')
+def post_detail(post_id):
+    """Отдельная страница одного поста (удобно для переходов из уведомлений)."""
+    viewer_id = current_user()['id'] if current_user() else 0
+    post = get_db().execute('''
+        SELECT posts.*, users.username, users.full_name, users.avatar_path,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+               EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE likes.post_id = posts.id AND likes.user_id = ?
+               ) AS liked
+        FROM posts
+        JOIN users ON posts.user_id = users.id
+        WHERE posts.id = ?
+    ''', (viewer_id, post_id)).fetchone()
+    if not post:
+        abort(404)
+    return render_template('post_detail.html', post=post)
+
+
+@app.route('/notifications')
+def notifications_list():
+    """Список уведомлений; при открытии сразу помечает все прочитанными."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    items = conn.execute('''
+        SELECT n.*, u.username AS actor_username, u.full_name, u.avatar_path,
+               p.content AS post_content
+        FROM notifications n
+        JOIN users u ON n.actor_id = u.id
+        LEFT JOIN posts p ON n.post_id = p.id
+        WHERE n.user_id = ?
+        ORDER BY n.id DESC
+        LIMIT 50
+    ''', (user['id'],)).fetchall()
+
+    conn.execute(
+        'UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0',
+        (user['id'],)
+    )
+    conn.commit()
+    return render_template('notifications.html', items=items)
+
+# ---------------------------------------------------------------------------
+# Мессенджер (личные сообщения)
+# ---------------------------------------------------------------------------
+
+def _get_dialogs(conn, user_id):
+    """Список всех диалогов пользователя, отсортированный по свежести."""
+    return conn.execute('''
+        SELECT u.id, u.username, u.full_name, u.avatar_path,
+               m.content AS last_content,
+               m.sender_id AS last_sender_id,
+               m.created_at AS last_at,
+               (SELECT COUNT(*) FROM messages m2
+                WHERE m2.sender_id = u.id
+                  AND m2.receiver_id = ?
+                  AND m2.is_read = 0) AS unread_count
+        FROM messages m
+        JOIN users u
+          ON u.id = CASE WHEN m.sender_id = ? THEN m.receiver_id ELSE m.sender_id END
+        WHERE m.id IN (
+            SELECT MAX(id)
+            FROM messages
+            WHERE sender_id = ? OR receiver_id = ?
+            GROUP BY CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END
+        )
+        ORDER BY m.id DESC
+    ''', (user_id, user_id, user_id, user_id, user_id)).fetchall()
+
+
+def _get_thread(conn, user_id, partner_id):
+    """Последние 100 сообщений в диалоге (от новых к старым для flex-col-reverse)."""
+    return conn.execute('''
+        SELECT messages.*, users.username, users.full_name
+        FROM messages
+        JOIN users ON messages.sender_id = users.id
+        WHERE (messages.sender_id = ? AND messages.receiver_id = ?)
+           OR (messages.sender_id = ? AND messages.receiver_id = ?)
+        ORDER BY messages.id DESC
+        LIMIT 100
+    ''', (user_id, partner_id, partner_id, user_id)).fetchall()
+
+
+@app.route('/messages')
+def messages_inbox():
+    """Страница мессенджера со списком диалогов."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    dialogs = _get_dialogs(get_db(), user['id'])
+    return render_template('messages.html', dialogs=dialogs, partner=None, thread=[])
+
+
+@app.route('/messages/<username>', methods=['GET', 'POST'])
+def chat(username):
+    """Переписка с пользователем <username> + HTMX-поллинг (?partial=1)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    partner = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not partner:
+        abort(404)
+    if partner['id'] == user['id']:
+        return redirect(url_for('messages_inbox'))
+
+    if request.method == 'POST':
+        content = request.form.get('content', '').strip()
+        if content and len(content) <= COMMENTS_MAX_LEN:
+            conn.execute(
+                'INSERT INTO messages (sender_id, receiver_id, content, is_read, created_at) '
+                'VALUES (?, ?, ?, 0, ?)',
+                (user['id'], partner['id'], content,
+                 datetime.now().isoformat(timespec='seconds'))
+            )
+            conn.commit()
+        if request.headers.get('HX-Request'):
+            thread = _get_thread(conn, user['id'], partner['id'])
+            return render_template(
+                '_messages_thread.html', partner=partner, thread=thread
+            )
+        return redirect(url_for('chat', username=username))
+
+    # Открыли чат (или сработал опрос) — помечаем входящие от собеседника прочитанными
+    conn.execute(
+        'UPDATE messages SET is_read = 1 '
+        'WHERE sender_id = ? AND receiver_id = ? AND is_read = 0',
+        (partner['id'], user['id'])
+    )
+    conn.commit()
+
+    thread = _get_thread(conn, user['id'], partner['id'])
+    if request.args.get('partial') == '1':
+        after = request.args.get('after', type=int)
+        latest_id = thread[0]['id'] if thread else 0
+        if after is not None and latest_id == after:
+            return '', 204
+        return render_template(
+            '_messages_thread.html', partner=partner, thread=thread
+        )
+
+    dialogs = _get_dialogs(conn, user['id'])
+    return render_template(
+        'messages.html', dialogs=dialogs, partner=partner, thread=thread
+    )
 
 # ---------------------------------------------------------------------------
 # Авторизация

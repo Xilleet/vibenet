@@ -1,0 +1,21 @@
+<div id="chat-thread"
+     hx-get="{{ url_for('chat', username=partner.username, partial=1, after=thread[0].id if thread else 0) }}"
+     hx-trigger="every 3s"
+     hx-swap="outerHTML"
+     class="flex-1 overflow-y-auto p-4 flex flex-col-reverse gap-2.5">
+{% for m in thread %}
+    {% set mine = (m.sender_id == current_user['id']) %}
+    <div class="max-w-[78%] rounded-2xl px-3.5 py-2 text-sm
+                {% if mine %}ml-auto bg-[#0077FF] text-white rounded-br-sm{% else %}mr-auto bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
+        <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
+        <div class="text-[10px] mt-1 text-right {% if mine %}text-white/70{% else %}text-gray-400{% endif %}"
+             title="{{ m.created_at }}">
+            {{ m.created_at[11:16] }}
+        </div>
+    </div>
+{% else %}
+    <p class="my-auto text-center text-xs text-gray-400">
+        Сообщений пока нет — напишите первым!
+    </p>
+{% endfor %}
+</div>
