@@ -41,6 +41,7 @@ def connect_db():
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA foreign_keys = ON')
     conn.execute('PRAGMA busy_timeout = 5000')
+    conn.create_function('ci_lower', 1, lambda s: s.lower() if s else '')
     return conn
 
 

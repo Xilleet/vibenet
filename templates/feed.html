@@ -3,18 +3,7 @@
 {% block title %}Лента · VibeNet{% endblock %}
 
 {% block content %}
-<div class="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-6">
     <!-- Левое меню -->
-    <aside class="hidden md:block">
-        <nav class="bg-white rounded-xl shadow-sm p-3 space-y-1 text-sm">
-            <a href="{{ url_for('feed') }}" class="block px-3 py-2 rounded-md bg-[#0077FF]/10 text-[#0077FF] font-medium">Моя страница</a>
-            <a href="{{ url_for('feed') }}" class="block px-3 py-2 rounded-md hover:bg-gray-100">Новости</a>
-            <a href="#" class="block px-3 py-2 rounded-md hover:bg-gray-100 text-gray-400">Мессенджер</a>
-            <a href="#" class="block px-3 py-2 rounded-md hover:bg-gray-100 text-gray-400">Друзья</a>
-        </nav>
-    </aside>
-
-    <!-- Основная область -->
     <div class="space-y-4">
         <!-- Форма создания поста — только для залогиненных -->
         {% if current_user %}
@@ -31,6 +20,19 @@
             <p class="text-sm text-gray-600 mb-3">Чтобы публиковать посты, нужно войти.</p>
             <a href="{{ url_for('login') }}" class="inline-block bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-md">Войти</a>
             <a href="{{ url_for('register') }}" class="inline-block ml-2 text-sm text-[#0077FF] hover:underline">Зарегистрироваться</a>
+        </div>
+        {% endif %}
+
+        {% if current_user %}
+        <div class="flex gap-2 bg-white rounded-xl shadow-sm p-2 text-sm">
+            <a href="{{ url_for('feed') }}"
+               class="px-3 py-1.5 rounded-md transition {% if tab == 'all' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}text-gray-600 hover:bg-gray-100{% endif %}">
+                Все новости
+            </a>
+            <a href="{{ url_for('feed', tab='friends') }}"
+               class="px-3 py-1.5 rounded-md transition {% if tab == 'friends' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}text-gray-600 hover:bg-gray-100{% endif %}">
+                Друзья
+            </a>
         </div>
         {% endif %}
 
@@ -63,14 +65,16 @@
             </footer>
         </article>
         {% else %}
-        <p class="text-center text-gray-500 py-8">Пока нет ни одного поста.</p>
+        <p class="text-center text-gray-500 py-8">
+            {{ 'В ленте друзей пока пусто.' if tab == 'friends' else 'Пока нет ни одного поста.' }}
+        </p>
         {% endfor %}
 
         <!-- Пагинация ленты: /?page=N -->
         {% if total_pages > 1 %}
         <nav class="flex items-center justify-between bg-white rounded-xl shadow-sm px-4 py-3 text-sm">
             {% if page > 1 %}
-            <a href="{{ url_for('feed', page=page-1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
+            <a href="{{ url_for('feed', page=page-1, tab='friends' if tab == 'friends' else None) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
             {% else %}
             <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">&larr; Новее</span>
             {% endif %}
@@ -78,12 +82,11 @@
             <span class="text-gray-500">Страница {{ page }} из {{ total_pages }}</span>
 
             {% if page < total_pages %}
-            <a href="{{ url_for('feed', page=page+1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
+            <a href="{{ url_for('feed', page=page+1, tab='friends' if tab == 'friends' else None) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
             {% else %}
             <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">Старее &rarr;</span>
             {% endif %}
         </nav>
         {% endif %}
     </div>
-</div>
 {% endblock %}

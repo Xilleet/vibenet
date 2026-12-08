@@ -25,10 +25,20 @@
 </head>
 <body class="font-sans text-gray-900">
     <!-- Шапка как у классического ВК -->
-    <header class="bg-[#0077FF] text-white shadow-md">
+    <header class="bg-[#0077FF] text-white shadow-md sticky top-0 z-20">
         <div class="max-w-5xl mx-auto px-4 py-3 flex items-center gap-6">
             <a href="{{ url_for('feed') }}" class="text-2xl font-bold tracking-tight">VibeNet</a>
-            <input type="text" placeholder="Поиск..." class="flex-1 max-w-md bg-white/20 placeholder-white/70 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:bg-white/30">
+            <form action="{{ url_for('search') }}" method="get" class="flex-1 max-w-md relative group">
+                <input type="search" name="q" value="{{ request.args.get('q', '') }}"
+                       placeholder="Поиск людей и постов..."
+                       autocomplete="off"
+                       hx-get="{{ url_for('search_quick') }}"
+                       hx-trigger="input changed delay:250ms, search"
+                       hx-target="#quick-search-results"
+                       class="w-full bg-white/20 placeholder-white/70 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:bg-white/30">
+                <div id="quick-search-results"
+                     class="hidden group-focus-within:block absolute left-0 right-0 top-full mt-1.5 z-30"></div>
+            </form>
             <nav class="ml-auto flex items-center gap-4 text-sm">
                 <a href="{{ url_for('feed') }}" class="hover:underline">Лента</a>
                 {% if current_user %}
@@ -49,7 +59,39 @@
 
     <!-- Основной контент страницы -->
     <main class="max-w-5xl mx-auto px-4 py-6">
-        {% block content %}{% endblock %}
+        {% set show_sidebar = request.endpoint not in ('login', 'register') %}
+        {% if show_sidebar %}
+        <div class="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-6 items-start">
+            <aside class="hidden md:block sticky top-20">
+                <nav class="bg-white rounded-xl shadow-sm p-3 space-y-1 text-sm">
+                    {% set is_my_profile = request.endpoint in ('profile', 'profile_edit') and current_user and request.view_args.get('username') == current_user['username'] %}
+                    {% set is_my_friends = request.endpoint == 'friends_list' and current_user and request.view_args.get('username') == current_user['username'] %}
+
+                    <a href="{{ url_for('profile', username=current_user['username']) if current_user else url_for('login') }}"
+                       class="block px-3 py-2 rounded-md {% if is_my_profile %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}hover:bg-gray-100{% endif %}">
+                        Моя страница
+                    </a>
+                    <a href="{{ url_for('feed') }}"
+                       class="block px-3 py-2 rounded-md {% if request.endpoint == 'feed' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}hover:bg-gray-100{% endif %}">
+                        Новости
+                    </a>
+                    <a href="{{ url_for('friends_list', username=current_user['username']) if current_user else url_for('login') }}"
+                       class="flex items-center justify-between px-3 py-2 rounded-md {% if is_my_friends %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}hover:bg-gray-100{% endif %}">
+                        <span>Друзья</span>
+                        {% if incoming_requests %}
+                        <span class="bg-[#0077FF] text-white text-xs font-medium px-1.5 py-0.5 rounded-full">{{ incoming_requests }}</span>
+                        {% endif %}
+                    </a>
+                    <a href="#" class="block px-3 py-2 rounded-md hover:bg-gray-100 text-gray-400">Мессенджер</a>
+                </nav>
+            </aside>
+            <div class="min-w-0">
+        {% endif %}
+                {% block content %}{% endblock %}
+        {% if show_sidebar %}
+            </div>
+        </div>
+        {% endif %}
     </main>
 </body>
 </html>

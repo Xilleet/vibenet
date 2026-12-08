@@ -119,12 +119,18 @@ def friendship_state(conn, viewer_id, other_id):
         return 'friends'
     return 'outgoing' if row['requester_id'] == viewer_id else 'incoming'
 
-
 @app.context_processor
 def inject_current_user():
-    """Делает current_user() доступным во ВСЕХ шаблонах автоматически."""
-    return {'current_user': current_user()}
-
+    """Делает current_user() и число входящих заявок доступными во ВСЕХ шаблонах."""
+    user = current_user()
+    incoming_requests = 0
+    if user:
+        incoming_requests = get_db().execute(
+            "SELECT COUNT(*) FROM friendships "
+            "WHERE addressee_id = ? AND status = 'pending'",
+            (user['id'],)
+        ).fetchone()[0]
+    return {'current_user': user, 'incoming_requests': incoming_requests}
 
 @app.context_processor
 def inject_csrf():
@@ -184,28 +190,39 @@ def csrf_protect():
 
 @app.route('/')
 def feed():
-    """Лента всех постов от новых к старым, постранично (?page=N)."""
+    """Лента постов от новых к старым: все (?tab=all) или друзья (?tab=friends)."""
     page = request.args.get('page', 1, type=int) or 1
-    if page < 1:
-        page = 1
+    page = max(page, 1)
+
+    viewer = current_user()
+    viewer_id = viewer['id'] if viewer else 0
+    tab = request.args.get('tab', 'all')
+    if not viewer or tab != 'friends':
+        tab = 'all'
+
+    if tab == 'friends':
+        where_sql = '''
+            WHERE posts.user_id = ?
+               OR posts.user_id IN (
+                   SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END
+                   FROM friendships
+                   WHERE status = 'accepted' AND (requester_id = ? OR addressee_id = ?)
+               )
+        '''
+        filter_params = (viewer_id, viewer_id, viewer_id, viewer_id)
+    else:
+        where_sql = ''
+        filter_params = ()
 
     conn = get_db()
-    total = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
+    total = conn.execute(
+        f'SELECT COUNT(*) FROM posts {where_sql}', filter_params
+    ).fetchone()[0]
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)  # ?page=999 прижмётся к последней странице
     offset = (page - 1) * POSTS_PER_PAGE
 
-    # id DESC — тай-брейк: у постов, созданных в одну секунду, порядок
-    # по одной created_at был бы нестабильным и мог «плавать» между запросами.
-    #
-    # like_count / liked / comment_count — коррелированные подзапросы: для
-    # каждой строки поста SQLite считает лайки, проверяет, лайкнул ли пост
-    # текущий читатель, и считает комментарии. Отдельных запросов на пост нет.
-    # Для анонима подставляем viewer_id = 0 — пользователей с id 0 нет,
-    # EXISTS всегда даёт 0.
-    viewer_id = current_user()['id'] if current_user() else 0
-
-    posts = conn.execute('''
+    posts = conn.execute(f'''
         SELECT posts.*, users.username, users.full_name, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
@@ -215,12 +232,13 @@ def feed():
                ) AS liked
         FROM posts
         JOIN users ON posts.user_id = users.id
+        {where_sql}
         ORDER BY posts.created_at DESC, posts.id DESC
         LIMIT ? OFFSET ?
-    ''', (viewer_id, POSTS_PER_PAGE, offset)).fetchall()
+    ''', (viewer_id, *filter_params, POSTS_PER_PAGE, offset)).fetchall()
 
     return render_template(
-        'feed.html', posts=posts, page=page, total_pages=total_pages
+        'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab
     )
 
 
@@ -242,6 +260,90 @@ def create_post():
         )
         conn.commit()
     return redirect(url_for('feed'))
+
+# ---------------------------------------------------------------------------
+# Поиск
+# ---------------------------------------------------------------------------
+
+def _like_pattern(q):
+    """Готовит безопасный шаблон для LIKE ... ESCAPE '!'."""
+    q_esc = (
+        q.lower()
+        .replace('!', '!!')
+        .replace('%', '!%')
+        .replace('_', '!_')
+    )
+    return f'%{q_esc}%'
+
+
+@app.route('/search')
+def search():
+    """Поиск пользователей и постов по подстроке (?q=...)."""
+    q = request.args.get('q', '').strip()
+    users = []
+    posts = []
+
+    if q:
+        pattern = _like_pattern(q)
+        conn = get_db()
+        users = conn.execute('''
+            SELECT id, username, full_name, bio, avatar_path
+            FROM users
+            WHERE ci_lower(username) LIKE ? ESCAPE '!'
+               OR ci_lower(full_name) LIKE ? ESCAPE '!'
+               OR ci_lower(bio) LIKE ? ESCAPE '!'
+            ORDER BY full_name
+            LIMIT 20
+        ''', (pattern, pattern, pattern)).fetchall()
+
+        viewer_id = current_user()['id'] if current_user() else 0
+        posts = conn.execute('''
+            SELECT posts.*, users.username, users.full_name, users.avatar_path,
+                   (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+                   (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+                   EXISTS (
+                       SELECT 1 FROM likes
+                       WHERE likes.post_id = posts.id AND likes.user_id = ?
+                   ) AS liked
+            FROM posts
+            JOIN users ON posts.user_id = users.id
+            WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
+            ORDER BY posts.created_at DESC, posts.id DESC
+            LIMIT 30
+        ''', (viewer_id, pattern)).fetchall()
+
+    return render_template('search.html', q=q, users=users, posts=posts)
+
+
+@app.route('/search/quick')
+def search_quick():
+    """Живой выпадающий список поиска в шапке (HTMX)."""
+    q = request.args.get('q', '').strip()
+    if not q:
+        return ''
+
+    pattern = _like_pattern(q)
+    conn = get_db()
+    users = conn.execute('''
+        SELECT id, username, full_name, bio, avatar_path
+        FROM users
+        WHERE ci_lower(username) LIKE ? ESCAPE '!'
+           OR ci_lower(full_name) LIKE ? ESCAPE '!'
+           OR ci_lower(bio) LIKE ? ESCAPE '!'
+        ORDER BY full_name
+        LIMIT 5
+    ''', (pattern, pattern, pattern)).fetchall()
+
+    posts = conn.execute('''
+        SELECT posts.id, posts.content, users.username, users.full_name
+        FROM posts
+        JOIN users ON posts.user_id = users.id
+        WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
+        ORDER BY posts.created_at DESC, posts.id DESC
+        LIMIT 3
+    ''', (pattern,)).fetchall()
+
+    return render_template('_quick_search.html', q=q, users=users, posts=posts)
 
 
 # ---------------------------------------------------------------------------
