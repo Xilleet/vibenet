@@ -15,6 +15,16 @@
             <div class="pb-2">
                 <h1 class="text-xl font-bold">{{ user.full_name }}</h1>
                 <p class="text-xs text-gray-500">@{{ user.username }} · на VibeNet с {{ user.created_at[:10] }}</p>
+                {# Счётчик друзей ведёт на страницу друзей; слово согласовано
+                   фильтром plural (1 друг / 2 друга / 5 друзей). Счётчик лежит
+                   ВНЕ свапа кнопки дружбы ниже — обновляется при перезагрузке
+                   страницы; честное ограничение, идея hx-swap-oob — в роадмапе. #}
+                <p class="text-xs text-gray-500 mt-0.5">
+                    <a href="{{ url_for('friends_list', username=user.username) }}"
+                       class="hover:text-[#0077FF] hover:underline">
+                        {{ friends_count }} {{ friends_count|plural('друг', 'друга', 'друзей') }}
+                    </a>
+                </p>
                 {# Загрузка аватарки — только на СВОЁМ профиле. HTMX умеет файлы:
                    hx-encoding делает из формы multipart/form-data, ответ роута —
                    свежий _avatar.html — заменяет большую аватарку на месте. #}
@@ -35,6 +45,13 @@
                    формой (PRG). Ссылка тоже только на СВОЁМ профиле. #}
                 <a href="{{ url_for('profile_edit', username=user.username) }}"
                    class="inline-block mt-1 text-xs text-[#0077FF] hover:underline">Редактировать профиль</a>
+                {% else %}
+                {# На чужом профиле — кнопка дружбы: самозаменяемый HTMX-виджет
+                   с четырьмя состояниями (none/outgoing/incoming/friends).
+                   На своём она не нужна: с собой дружен по умолчанию. #}
+                {% with f_user=user, f_state=friend_state %}
+                {% include '_friend_button.html' %}
+                {% endwith %}
                 {% endif %}
             </div>
         </div>

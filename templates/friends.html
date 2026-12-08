@@ -1,0 +1,85 @@
+{% extends 'base.html' %}
+
+{% block title %}Друзья · {{ p_user.full_name }} · VibeNet{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-4">
+    <section class="bg-white rounded-xl shadow-sm p-4">
+        <div class="flex items-center justify-between mb-1">
+            <h1 class="text-xl font-bold">Друзья</h1>
+            <a href="{{ url_for('profile', username=p_user.username) }}"
+               class="text-xs text-[#0077FF] hover:underline">&larr; к профилю {{ p_user.full_name }}</a>
+        </div>
+        {# Слово согласовано фильтром plural: 1 друг / 2 друга / 5 друзей #}
+        <p class="text-xs text-gray-500 mb-4">
+            {{ friends|length }} {{ friends|length|plural('друг', 'друга', 'друзей') }}
+            у {{ p_user.full_name }}
+        </p>
+
+        {% if is_owner and incoming %}
+        {# Входящие заявки видит ТОЛЬКО владелец страницы. Действия здесь —
+           классические формы с PRG (как редактирование профиля): после
+           нажатия роут ответит редиректом обратно на эту страницу, и она
+           перерисуется уже без заявки. Это второй, не-HTMX мир дружбы;
+           первый — кнопка на профиле (см. _friend_button.html). #}
+        <div class="mb-6">
+            <h2 class="font-medium text-sm mb-1">
+                Заявки в друзья · {{ incoming|length }}
+                {{ incoming|length|plural('заявка', 'заявки', 'заявок') }}
+            </h2>
+            <div class="divide-y divide-gray-100">
+                {% for r in incoming %}
+                <div class="flex items-center gap-3 py-2">
+                    {% with av_user=r, av_size='w-10 h-10 text-sm' %}
+                    {% include '_avatar.html' %}
+                    {% endwith %}
+                    <a href="{{ url_for('profile', username=r.username) }}"
+                       class="text-sm font-medium hover:underline flex-1">{{ r.full_name }}</a>
+                    <form action="{{ url_for('friend_accept', username=r.username) }}"
+                          method="post" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit"
+                                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">Принять</button>
+                    </form>
+                    <form action="{{ url_for('friend_decline', username=r.username) }}"
+                          method="post" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit"
+                                class="bg-gray-100 hover:bg-gray-200 text-gray-600 text-xs font-medium px-3 py-1.5 rounded-md transition">Отклонить</button>
+                    </form>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
+
+        {# Список принятых дружб виден всем, как и профили. Дружба хранится
+           одной строкой, «друг» здесь — вторая её сторона (CASE в JOIN
+           роута friends_list). #}
+        <div class="divide-y divide-gray-100">
+            {% for f in friends %}
+            <div class="flex items-center gap-3 py-2">
+                {% with av_user=f, av_size='w-10 h-10 text-sm' %}
+                {% include '_avatar.html' %}
+                {% endwith %}
+                <a href="{{ url_for('profile', username=f.username) }}"
+                   class="text-sm font-medium hover:underline flex-1">{{ f.full_name }}</a>
+                {% if is_owner %}
+                {# «Удалить из друзей» — тот же переключательный роут:
+                   дружба -> DELETE. Форма без HTMX, поэтому роут ответит
+                   редиректом (PRG), а не фрагментом. #}
+                <form action="{{ url_for('friend_toggle', username=f.username) }}"
+                      method="post" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit"
+                            class="text-xs text-gray-400 hover:text-red-600 hover:underline">Удалить из друзей</button>
+                </form>
+                {% endif %}
+            </div>
+            {% else %}
+            <p class="text-sm text-gray-500 text-center py-4">Друзей пока нет.</p>
+            {% endfor %}
+        </div>
+    </section>
+</div>
+{% endblock %}

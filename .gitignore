@@ -9,3 +9,4 @@ vibenet.db
 
 # Пользовательские файлы: байты, а не код (см. README, «Файлы»)
 static/uploads/
+infra.md

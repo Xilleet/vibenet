@@ -11,6 +11,10 @@ VibeNet — мини-соцсеть на Flask.
   POST /profile/<username>/avatar — загрузить аватарку на своём профиле (HTMX)
   GET  /profile/<username>/edit  — форма редактирования имени и bio (только своё)
   POST /profile/<username>/edit  — сохранить имя и bio, редирект на профиль (PRG)
+  POST /friend/<username>         — переключатель дружбы: заявка / отмена / удаление
+  POST /friend/<username>/accept  — принять входящую заявку
+  POST /friend/<username>/decline  — отклонить входящую заявку
+  GET  /friends/<username>       — список друзей; владельцу — ещё и входящие заявки
 
   GET  /register              — форма регистрации
   POST /register              — создать нового пользователя
@@ -91,6 +95,31 @@ def current_user():
     return user
 
 
+def friendship_state(conn, viewer_id, other_id):
+    """Состояние дружбы между двумя людьми — ОДНИМ запросом в обе стороны.
+
+    none     — ни заявки, ни дружбы;
+    outgoing — заявку отправил viewer (можно отменить);
+    incoming — заявку прислал другой (можно принять/отклонить);
+    friends  — заявка принята;
+    self     — это один и тот же человек (кнопка дружбы не нужна).
+
+    Дружба хранится одной строкей (миграция 007), направление строки
+    подсказывает, чья заявка: requester == viewer — исходящая."""
+    if viewer_id == other_id:
+        return 'self'
+    row = conn.execute('''
+        SELECT requester_id, status FROM friendships
+        WHERE (requester_id = ? AND addressee_id = ?)
+           OR (requester_id = ? AND addressee_id = ?)
+    ''', (viewer_id, other_id, other_id, viewer_id)).fetchone()
+    if row is None:
+        return 'none'
+    if row['status'] == 'accepted':
+        return 'friends'
+    return 'outgoing' if row['requester_id'] == viewer_id else 'incoming'
+
+
 @app.context_processor
 def inject_current_user():
     """Делает current_user() доступным во ВСЕХ шаблонах автоматически."""
@@ -103,6 +132,24 @@ def inject_csrf():
     в POST-формах: <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">.
     Сам токен генерируется в before_request (см. csrf_protect)."""
     return {'csrf_token': lambda: session.get('csrf_token', '')}
+
+
+@app.template_filter('plural')
+def plural_filter(n, one, few, many):
+    """Русская плюрализация: {{ n | plural('друг', 'друга', 'друзей') }}.
+
+    Правило: остаток 1 (кроме …11) — «один» (1 друг, 21 друг);
+    остаток 2-4 (кроме 12-14) — «пара» (2 друга, 23 друга);
+    всё остальное (0, 5-20, 11-14) — «много» (5 друзей, 11 друзей).
+    Фильтр общий: в friends.html он же согласует «заявку/заявки/заявок».
+    Без него осталась бы наивная конструкция «n==1 ? друг : друзей» —
+    а она врёт на «2 друга»."""
+    n = int(n)
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +186,8 @@ def csrf_protect():
 def feed():
     """Лента всех постов от новых к старым, постранично (?page=N)."""
     page = request.args.get('page', 1, type=int) or 1
-    page = max(page, 1)
+    if page < 1:
+        page = 1
 
     conn = get_db()
     total = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
@@ -518,6 +566,198 @@ def profile_edit(username):
     )
 
 
+# ---------------------------------------------------------------------------
+# Друзья
+# ---------------------------------------------------------------------------
+
+def _friend_button_response(target):
+    """Общий хвост всех трёх роутов-действий: свежий фрагмент кнопки.
+
+    Состояние пересчитывается из базы ПОСЛЕ действия — фрагмент всегда
+    честный, даже если кнопка на экране устарела (двойной клик, вторая
+    вкладка): UI «самозалечивается»."""
+    state = friendship_state(
+        get_db(),
+        current_user()['id'] if current_user() else 0,
+        target['id'],
+    )
+    return render_template('_friend_button.html', f_user=target, f_state=state)
+
+
+@app.route('/friend/<username>', methods=['POST'])
+def friend_toggle(username):
+    """Главная кнопка дружбы — ПЕРЕКЛЮЧАТЕЛЬ, как кнопка лайка:
+
+      нет заявки  -> отправить (строка pending);
+      отправлена  -> отменить (строка удалена);
+      уже друзья  -> удалить из друзей.
+
+    Входящую заявку этот роут НЕ трогает: «принять» и «отклонить» —
+    два отдельных роута, иначе у переключателя было бы больше двух
+    исходов и он перестал бы быть переключателем.
+
+    Один роут — два ответа, по заголовку HX-Request (HTMX кладёт его
+    в каждый свой запрос):
+      * HTMX-кнопке на профиле — свежий фрагмент кнопки;
+      * обычной форме со страницы «Друзья» — редирект (PRG).
+    Кнопке лайка такая ветка не нужна: она живёт только в HTMX-виджете.
+    Действия дружбы вызываются из обоих миров — поэтому роут умеет оба."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+    if target['id'] == user['id']:
+        abort(403)  # сам с собой уже дружен; в БД это бережёт CHECK
+
+    state = friendship_state(conn, user['id'], target['id'])
+    if state == 'none':
+        conn.execute(
+            'INSERT INTO friendships (requester_id, addressee_id, status, created_at) '
+            "VALUES (?, ?, 'pending', ?)",
+            (user['id'], target['id'],
+             datetime.now().isoformat(timespec='seconds'))
+        )
+        conn.commit()
+    elif state in ('outgoing', 'friends'):
+        # Универсальный DELETE в обе стороны: отменить можно только СВОЮ
+        # исходящую, а вот дружба могла быть создана заявкой с любой из
+        # двух сторон — заранее не известно, кто был инициатором.
+        conn.execute('''
+            DELETE FROM friendships
+            WHERE (requester_id = ? AND addressee_id = ?)
+               OR (requester_id = ? AND addressee_id = ?)
+        ''', (user['id'], target['id'], target['id'], user['id']))
+        conn.commit()
+    # state == 'incoming' — нарочно без ветки: у входящей заявки свои
+    # кнопки (принять/отклонить), переключатель за них не отвечает.
+
+    if request.headers.get('HX-Request'):
+        return _friend_button_response(target)
+    return redirect(url_for('friends_list', username=user['username']))
+
+
+@app.route('/friend/<username>/accept', methods=['POST'])
+def friend_accept(username):
+    """Принять ВХОДЯЩУЮ заявку от <username>: pending -> accepted.
+
+    Если заявки уже нет (кнопка устарела — двойной клик, вторая вкладка),
+    UPDATE затрагивает 0 строк и ничего не ломает: состояние пересчитается
+    из базы, ответ будет честным. Отдельной ошибки не raise'им — это не
+    исключительная ситуация, а гонка кликов."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+    if target['id'] == user['id']:
+        abort(403)
+
+    conn.execute(
+        "UPDATE friendships SET status = 'accepted' "
+        'WHERE requester_id = ? AND addressee_id = ? AND status = ?',
+        (target['id'], user['id'], 'pending')
+    )
+    conn.commit()
+
+    if request.headers.get('HX-Request'):
+        return _friend_button_response(target)
+    return redirect(url_for('friends_list', username=user['username']))
+
+
+@app.route('/friend/<username>/decline', methods=['POST'])
+def friend_decline(username):
+    """Отклонить входящую заявку: строка pending удаляется.
+
+    «Отклонённая» заявка в базе не хранится: history отказов соцсети
+    не нужна. Если заявки уже нет — DELETE затрагивает 0 строк,
+    UI самозалечивается (см. friend_accept)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+    if target['id'] == user['id']:
+        abort(403)
+
+    conn.execute(
+        'DELETE FROM friendships '
+        'WHERE requester_id = ? AND addressee_id = ? AND status = ?',
+        (target['id'], user['id'], 'pending')
+    )
+    conn.commit()
+
+    if request.headers.get('HX-Request'):
+        return _friend_button_response(target)
+    return redirect(url_for('friends_list', username=user['username']))
+
+
+@app.route('/friends/<username>')
+def friends_list(username):
+    """Список друзей пользователя (+ входящие заявки — только владельцу).
+
+    Принятые дружи видны всем, как и сам профиль. А вот секция «Заявки»
+    и кнопки действий — только владельцу страницы: принимать чужие
+    заявки не имеет смысла, а прятать чужие — честно.
+
+    Пагинации пока нет — как у комментариев, задача лежит в роадмапе.
+
+    CASE в JOIN — трюк для «друга»: дружба хранится одной строкой, и
+    «друг владельца страницы» — это вторая сторона строки: если владелец
+    был инициатором, друг — addressee, иначе — requester."""
+    conn = get_db()
+    p_user = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not p_user:
+        abort(404)
+
+    friends = conn.execute('''
+        SELECT users.id, users.username, users.full_name, users.avatar_path
+        FROM friendships
+        JOIN users ON users.id = CASE WHEN friendships.requester_id = ?
+                                       THEN friendships.addressee_id
+                                       ELSE friendships.requester_id END
+        WHERE (friendships.requester_id = ? OR friendships.addressee_id = ?)
+          AND friendships.status = 'accepted'
+        ORDER BY users.username
+    ''', (p_user['id'], p_user['id'], p_user['id'])).fetchall()
+
+    me = current_user()
+    is_owner = bool(me and me['id'] == p_user['id'])
+
+    incoming = []
+    if is_owner:
+        incoming = conn.execute('''
+            SELECT users.id, users.username, users.full_name, users.avatar_path
+            FROM friendships
+            JOIN users ON users.id = friendships.requester_id
+            WHERE friendships.addressee_id = ?
+              AND friendships.status = 'pending'
+            ORDER BY friendships.created_at DESC, friendships.id DESC
+        ''', (p_user['id'],)).fetchall()
+
+    return render_template(
+        'friends.html', p_user=p_user, friends=friends,
+        incoming=incoming, is_owner=is_owner,
+    )
+
+
 @app.route('/profile/<username>')
 def profile(username):
     """Страница пользователя и его стена (постранично)."""
@@ -555,9 +795,21 @@ def profile(username):
         LIMIT ? OFFSET ?
     ''', (viewer_id, user['id'], POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
 
+    # Друзья: счётчик показываем всем, состояние — для кнопки на чужом
+    # профиле (сам partial по состоянию решает, что рисовать; анониму
+    # он покажет ссылку на вход). viewer_id = 0 у анонима — SELECT
+    # не найдёт строк, состояние честно 'none'.
+    friends_count = conn.execute('''
+        SELECT COUNT(*) FROM friendships
+        WHERE status = 'accepted'
+          AND (requester_id = ? OR addressee_id = ?)
+    ''', (user['id'], user['id'])).fetchone()[0]
+
     return render_template(
         'profile.html', user=user, posts=posts,
-        page=page, total_pages=total_pages
+        page=page, total_pages=total_pages,
+        friends_count=friends_count,
+        friend_state=friendship_state(conn, viewer_id, user['id']),
     )
 
 
