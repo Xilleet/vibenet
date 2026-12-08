@@ -9,6 +9,8 @@ VibeNet — мини-соцсеть на Flask.
   POST /post/<id>/comments    — добавить комментарий (HTMX, ответ — фрагмент)
   GET  /profile/<username>   — страница пользователя, стена (постранично)
   POST /profile/<username>/avatar — загрузить аватарку на своём профиле (HTMX)
+  GET  /profile/<username>/edit  — форма редактирования имени и bio (только своё)
+  POST /profile/<username>/edit  — сохранить имя и bio, редирект на профиль (PRG)
 
   GET  /register              — форма регистрации
   POST /register              — создать нового пользователя
@@ -59,6 +61,12 @@ COMMENTS_MAX_LEN = 2000
 ALLOWED_AVATAR_EXTS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 MAX_AVATAR_BYTES = 2 * 1024 * 1024   # 2 МБ на файл
 AVATAR_SIZE = 256                    # центр-кроп до 256x256 JPEG
+
+# Редактирование профиля: потолки длин имени и bio. Двойная проверка —
+# та же, что у комментариев: maxlength в инпутах останавливает людей,
+# константы в роуте останавливают подделанные запросы.
+FULL_NAME_MAX_LEN = 100
+BIO_MAX_LEN = 500
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +443,78 @@ def upload_avatar(username):
         av_size='w-20 h-20 text-2xl font-semibold border-4 border-white',
         av_id=f'avatar-{username}',
         error=error,
+    )
+
+
+@app.route('/profile/<username>/edit', methods=['GET', 'POST'])
+def profile_edit(username):
+    """Редактирование СВОЕГО профиля: имя и bio.
+
+    Единственная фича на классических формах, без HTMX — осознанно:
+    форме из двух полей не нужен partial-виджет, а перезагрузка после
+    «Сохранить» здесь уместна. Схема Post/Redirect/Get (PRG):
+
+      * GET  /profile/<user>/edit — форма, заполненная текущими значениями;
+      * POST туда же            — валидация, UPDATE, и РЕДИРЕКТ на профиль.
+
+    Почему редирект, а не рендер в ответ на POST: на F5 после сохранения
+    браузер предложит «отправить данные заново?» и повторит запрос —
+    то же bio запишется ещё раз. После редиректа в истории остаётся
+    обычный GET, его можно обновлять сколько угодно.
+
+    Валидация двойная: maxlength в инпутах для людей, константы
+    FULL_NAME_MAX_LEN / BIO_MAX_LEN в роуте для подделанных запросов.
+    Пустое имя не проходит; пустое bio — проходит и просто очищает графу.
+
+    username НЕ редактируется: он зашит в URL профиля, в id аватарки
+    (#avatar-<username>) и в проверку «мой ли профиль» — переименование
+    логина это отдельная фича (с редиректами со старых URL)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    # Чужой профиль — 403; несуществующий — тоже 403 (имя-то не твоё),
+    # ровно тот же порядок проверок, что в upload_avatar.
+    if user['username'] != username:
+        abort(403)
+
+    conn = get_db()
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not profile:
+        abort(404)
+
+    if request.method == 'POST':
+        full_name = request.form.get('full_name', '').strip()
+        bio = request.form.get('bio', '').strip()
+
+        error = None
+        if not full_name:
+            error = 'Имя не может быть пустым'
+        elif len(full_name) > FULL_NAME_MAX_LEN:
+            error = f'Имя длиннее {FULL_NAME_MAX_LEN} символов'
+        elif len(bio) > BIO_MAX_LEN:
+            error = f'«О себе» длиннее {BIO_MAX_LEN} символов'
+
+        if error:
+            # Ошибка — снова форма, но с ВВЕДЁННЫМИ значениями,
+            # чтобы после одной опечатки не перепечатывать всё.
+            return render_template(
+                'profile_edit.html', username=username,
+                full_name=full_name, bio=bio, error=error,
+            )
+
+        conn.execute(
+            'UPDATE users SET full_name = ?, bio = ? WHERE id = ?',
+            (full_name, bio, profile['id'])
+        )
+        conn.commit()
+        return redirect(url_for('profile', username=username))
+
+    return render_template(
+        'profile_edit.html', username=username,
+        full_name=profile['full_name'], bio=profile['bio'],
     )
 
 

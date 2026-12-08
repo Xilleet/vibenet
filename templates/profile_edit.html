@@ -1,0 +1,51 @@
+{% extends 'base.html' %}
+
+{% block title %}Редактирование профиля · VibeNet{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-4">
+    <section class="bg-white rounded-xl shadow-sm p-4">
+        <h1 class="text-xl font-bold mb-1">Редактирование профиля</h1>
+        <p class="text-xs text-gray-500 mb-4">
+            @{{ username }} · новое имя сразу появится в ленте, комментариях и на стене
+        </p>
+
+        {% if error %}
+        <div class="mb-4 bg-red-50 border border-red-200 text-red-700 text-sm rounded-md px-3 py-2">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        {# Классическая форма: method=post + action, БЕЗ HTMX — единственная
+           такая фича проекта. После сохранения роут отвечает редиректом на
+           профиль (схема Post/Redirect/Get): F5 после «Сохранить» повторяет
+           не POST, а безобидный GET. Скрытый CSRF — как у всех POST-форм. #}
+        <form action="{{ url_for('profile_edit', username=username) }}"
+              method="post" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <div>
+                <label for="full_name" class="block text-sm font-medium mb-1">Имя</label>
+                <input type="text" id="full_name" name="full_name" required
+                       value="{{ full_name }}" maxlength="100"
+                       class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">
+            </div>
+
+            <div>
+                <label for="bio" class="block text-sm font-medium mb-1">О себе</label>
+                <textarea id="bio" name="bio" rows="4" maxlength="300"
+                          placeholder="Пара строк о вас"
+                          class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">{{ bio }}</textarea>
+                <p class="text-xs text-gray-400 mt-1">Пустое поле очистит «о себе» в профиле.</p>
+            </div>
+
+            <div class="flex items-center gap-3">
+                <button type="submit"
+                        class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-md transition">Сохранить</button>
+                <a href="{{ url_for('profile', username=username) }}"
+                   class="text-sm text-gray-500 hover:underline">Отмена</a>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

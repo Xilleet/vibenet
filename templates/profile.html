@@ -31,11 +31,17 @@
                     <button type="submit"
                             class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">Загрузить</button>
                 </form>
+                {# Редактирование имени и bio — отдельная страница с классической
+                   формой (PRG). Ссылка тоже только на СВОЁМ профиле. #}
+                <a href="{{ url_for('profile_edit', username=user.username) }}"
+                   class="inline-block mt-1 text-xs text-[#0077FF] hover:underline">Редактировать профиль</a>
                 {% endif %}
             </div>
         </div>
+        {# bio может быть многострочным (textarea в редакторе) — pre-wrap
+           сохраняет переносы при показе, как у текста постов #}
         {% if user.bio %}
-        <p class="px-4 pb-4 text-sm text-gray-700">{{ user.bio }}</p>
+        <p class="px-4 pb-4 text-sm text-gray-700 whitespace-pre-wrap">{{ user.bio }}</p>
         {% endif %}
     </section>
 
