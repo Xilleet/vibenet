@@ -1,0 +1,47 @@
+<div id="cover-{{ user.username }}"
+     class="relative h-32 md:h-36 bg-gradient-to-r from-[#0077FF] via-[#1B87FF] to-[#389BFF] overflow-hidden htmx-fade">
+    {% if user.cover_path %}
+    <img src="{{ url_for('static', filename=user.cover_path) }}"
+         alt="Обложка {{ user.full_name }}"
+         class="w-full h-full object-cover">
+    {% endif %}
+
+    {% if current_user and current_user['username'] == user.username %}
+    <div class="absolute top-3 right-3 flex items-center gap-1.5">
+        <form hx-post="{{ url_for('upload_cover', username=user.username) }}"
+              hx-encoding="multipart/form-data"
+              hx-target="#cover-{{ user.username }}"
+              hx-swap="outerHTML settle:150ms"
+              hx-trigger="change">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label class="inline-flex items-center gap-1.5 cursor-pointer bg-black/35 hover:bg-black/55 text-white backdrop-blur-sm text-xs font-medium px-2.5 py-1.5 rounded-lg transition">
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6.827 6.175A2.31 2.31 0 0 1 5.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 0 0-1.134-.175 2.31 2.31 0 0 1-1.64-1.055l-.822-1.316a2.192 2.192 0 0 0-1.736-1.039 48.774 48.774 0 0 0-5.232 0 2.192 2.192 0 0 0-1.736 1.039l-.821 1.316Z" />
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M16.5 12.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0Z" />
+                </svg>
+                <span>Обложка</span>
+                <input type="file" name="cover"
+                       accept="image/png,image/jpeg,image/gif,image/webp"
+                       class="sr-only">
+            </label>
+        </form>
+        {% if user.cover_path %}
+        <button type="button"
+                hx-post="{{ url_for('delete_cover', username=user.username) }}"
+                hx-target="#cover-{{ user.username }}"
+                hx-swap="outerHTML settle:150ms"
+                hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                title="Убрать обложку"
+                class="bg-black/35 hover:bg-black/55 text-white backdrop-blur-sm text-xs px-2.5 py-1.5 rounded-lg transition">
+            &times;
+        </button>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {% if cover_error %}
+    <p class="absolute bottom-2 right-3 bg-red-600/90 text-white text-xs px-2.5 py-1 rounded-md">
+        {{ cover_error }}
+    </p>
+    {% endif %}
+</div>

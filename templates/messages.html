@@ -56,16 +56,35 @@
         <form hx-post="{{ url_for('chat', username=partner.username) }}"
               hx-target="#chat-thread"
               hx-swap="outerHTML"
-              hx-on::after-request="if(event.detail.successful) this.reset()"
-              class="p-3 border-t border-gray-100 flex gap-2 shrink-0">
+              hx-on::after-request="if(event.detail.successful) { this.reset(); document.getElementById('reply-to-id').value = ''; document.getElementById('reply-bar').classList.add('hidden'); }"
+              class="border-t border-gray-100 shrink-0">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <input type="text" name="content" required maxlength="2000" autocomplete="off" autofocus
-                   placeholder="Напишите сообщение..."
-                   class="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">
-            <button type="submit"
-                    class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-md transition">
-                Отправить
-            </button>
+            <input type="hidden" name="reply_to_id" id="reply-to-id" value="">
+
+            <div id="reply-bar" class="hidden px-3 pt-2.5 flex items-center justify-between gap-2 text-xs">
+                <div class="min-w-0 border-l-2 border-[#0077FF] pl-2">
+                    <div id="reply-author" class="font-medium text-[#0077FF] truncate"></div>
+                    <div id="reply-snippet" class="text-gray-500 truncate"></div>
+                </div>
+                <button type="button" title="Отменить ответ"
+                        hx-on:click="
+                            document.getElementById('reply-to-id').value = '';
+                            document.getElementById('reply-bar').classList.add('hidden');
+                        "
+                        class="text-gray-400 hover:text-gray-600 text-base leading-none px-1.5">
+                    &times;
+                </button>
+            </div>
+
+            <div class="p-3 flex gap-2">
+                <input type="text" id="chat-input" name="content" required maxlength="2000" autocomplete="off" autofocus
+                       placeholder="Напишите сообщение..."
+                       class="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">
+                <button type="submit"
+                        class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-lg transition">
+                    Отправить
+                </button>
+            </div>
         </form>
         {% else %}
         <div class="flex-1 flex items-center justify-center p-6 text-center text-sm text-gray-400">

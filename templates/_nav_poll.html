@@ -20,3 +20,21 @@
     <span class="bg-[#0077FF] text-white text-xs font-medium px-1.5 py-0.5 rounded-full">{{ unread_messages }}</span>
     {% endif %}
 </span>
+
+<span id="mob-badge-friends" hx-swap-oob="outerHTML">
+    {% if incoming_requests %}
+    <span class="absolute top-0.5 right-1 bg-[#0077FF] text-white text-[9px] font-bold px-1 rounded-full leading-4">{{ incoming_requests }}</span>
+    {% endif %}
+</span>
+
+<span id="mob-badge-notifications" hx-swap-oob="outerHTML">
+    {% if unread_notifications %}
+    <span class="absolute top-0.5 right-2 bg-[#0077FF] text-white text-[9px] font-bold px-1 rounded-full leading-4">{{ unread_notifications }}</span>
+    {% endif %}
+</span>
+
+<span id="mob-badge-messages" hx-swap-oob="outerHTML">
+    {% if unread_messages %}
+    <span class="absolute top-0.5 right-0.5 bg-[#0077FF] text-white text-[9px] font-bold px-1 rounded-full leading-4">{{ unread_messages }}</span>
+    {% endif %}
+</span>

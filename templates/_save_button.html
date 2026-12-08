@@ -1,0 +1,24 @@
+<div id="save-{{ post.id }}" class="htmx-fade flex items-center">
+    {% if current_user %}
+    <button type="button"
+            hx-post="{{ url_for('toggle_save', post_id=post.id, from_saved=1 if on_saved_page else None) }}"
+            hx-target="{% if on_saved_page %}#post-{{ post.id }}{% else %}#save-{{ post.id }}{% endif %}"
+            hx-swap="{% if on_saved_page %}outerHTML swap:200ms{% else %}outerHTML settle:100ms{% endif %}"
+            hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+            class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition
+                   {% if post.saved %}border-amber-400/60 bg-amber-50 text-amber-700 font-medium{% else %}border-gray-200 text-gray-500 hover:border-gray-300{% endif %}">
+        <svg class="w-3.5 h-3.5" fill="{% if post.saved %}currentColor{% else %}none{% endif %}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" />
+        </svg>
+        {{ 'В закладках' if post.saved else 'Сохранить' }}
+    </button>
+    {% else %}
+    <a href="{{ url_for('login') }}" title="Войдите, чтобы сохранять посты"
+       class="inline-flex items-center gap-1.5 rounded-full border border-gray-200 px-3 py-1.5 text-xs text-gray-500 hover:border-gray-300">
+        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" />
+        </svg>
+        Сохранить
+    </a>
+    {% endif %}
+</div>

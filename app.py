@@ -24,6 +24,7 @@ VibeNet — мини-соцсеть на Flask.
 """
 
 import os
+import re
 import secrets
 from datetime import datetime
 
@@ -76,7 +77,11 @@ ALLOWED_AVATAR_EXTS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 MAX_AVATAR_BYTES = 2 * 1024 * 1024   # 2 МБ на файл
 AVATAR_SIZE = 256                    # центр-кроп до 256x256 JPEG
 MAX_POST_IMAGE_BYTES = 4 * 1024 * 1024  # 4 МБ на картинку поста
-POST_IMAGE_MAX_SIDE = 1200              # сжимаем длинную сторону до 1200px
+POST_IMAGE_MAX_SIDE = 1200  
+
+MAX_COVER_BYTES = 4 * 1024 * 1024       # 4 МБ на обложку
+COVER_WIDTH = 1200
+COVER_HEIGHT = 360            # сжимаем длинную сторону до 1200px
 
 # Редактирование профиля: потолки длин имени и bio. Двойная проверка —
 # та же, что у комментариев: maxlength в инпутах останавливает людей,
@@ -230,6 +235,26 @@ def short_dt_filter(iso_str):
         return f'сегодня в {dt:%H:%M}'
     return f'{dt.day} {month} в {dt:%H:%M}'
 
+@app.template_filter('chat_day')
+def chat_day_filter(iso_str):
+    """2026-12-08T17:06:04 -> 'Сегодня' / 'Вчера' / '5 дек'."""
+    if not iso_str:
+        return ''
+    try:
+        d = datetime.fromisoformat(iso_str).date()
+    except ValueError:
+        return iso_str[:10]
+    today = datetime.now().date()
+    diff = (today - d).days
+    if diff == 0:
+        return 'Сегодня'
+    if diff == 1:
+        return 'Вчера'
+    month = MONTHS_RU[d.month]
+    if d.year != today.year:
+        return f'{d.day} {month} {d.year}'
+    return f'{d.day} {month}'
+
 # ---------------------------------------------------------------------------
 # CSRF-защита
 # ---------------------------------------------------------------------------
@@ -301,13 +326,17 @@ def feed():
                EXISTS (
                    SELECT 1 FROM likes
                    WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked
+               ) AS liked,
+               EXISTS (
+                   SELECT 1 FROM saved_posts
+                   WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+               ) AS saved
         FROM posts
         JOIN users ON posts.user_id = users.id
         {where_sql}
         ORDER BY posts.created_at DESC, posts.id DESC
         LIMIT ? OFFSET ?
-    ''', (viewer_id, *filter_params, POSTS_PER_PAGE, offset)).fetchall()
+    ''', (viewer_id, viewer_id, *filter_params, POSTS_PER_PAGE, offset)).fetchall()
 
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab
@@ -331,6 +360,17 @@ def _save_post_image(file):
     except (UnidentifiedImageError, OSError):
         return None, 'Файл не похож на картинку'
 
+    dir_path = os.path.join(app.static_folder, 'uploads', 'posts')
+    os.makedirs(dir_path, exist_ok=True)
+
+    # Проверяем реальный формат байтов через img.format, а не только расширение.
+    # Анимированный GIF сохраняем как есть (лимит 4 МБ уже проверен выше).
+    if img.format == 'GIF' and getattr(img, 'is_animated', False):
+        name = f'{secrets.token_hex(16)}.gif'
+        file.seek(0)
+        file.save(os.path.join(dir_path, name))
+        return f'uploads/posts/{name}', None
+
     # Поправляем поворот по EXIF (частая беда фото с телефонов)
     img = ImageOps.exif_transpose(img)
     # Сжимаем с сохранением пропорций, не растягивая маленькие
@@ -338,8 +378,6 @@ def _save_post_image(file):
     img = img.convert('RGB')
 
     name = f'{secrets.token_hex(16)}.jpg'
-    dir_path = os.path.join(app.static_folder, 'uploads', 'posts')
-    os.makedirs(dir_path, exist_ok=True)
     img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
     return f'uploads/posts/{name}', None
 
@@ -447,6 +485,8 @@ def delete_post(post_id):
     conn.execute('DELETE FROM likes WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
+    conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
+    conn.execute('UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',(post_id,))
     conn.execute('DELETE FROM posts WHERE id = ?', (post_id,))
     conn.commit()
 
@@ -459,6 +499,30 @@ def delete_post(post_id):
     if request.headers.get('HX-Request'):
         return ''
     return redirect(url_for('feed'))
+
+@app.route('/post/<int:post_id>/pin', methods=['POST'])
+def pin_post(post_id):
+    """Закрепляет или открепляет свой пост на стене своего профиля (PRG)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id, user_id FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+    if post['user_id'] != user['id']:
+        abort(403)
+
+    new_pinned = None if user['pinned_post_id'] == post_id else post_id
+    conn.execute(
+        'UPDATE users SET pinned_post_id = ? WHERE id = ?',
+        (new_pinned, user['id'])
+    )
+    conn.commit()
+    return redirect(url_for('profile', username=user['username']))
 
 # ---------------------------------------------------------------------------
 # Поиск
@@ -503,13 +567,17 @@ def search():
                    EXISTS (
                        SELECT 1 FROM likes
                        WHERE likes.post_id = posts.id AND likes.user_id = ?
-                   ) AS liked
+                   ) AS liked,
+                   EXISTS (
+                       SELECT 1 FROM saved_posts
+                       WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+                   ) AS saved
             FROM posts
             JOIN users ON posts.user_id = users.id
             WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
             ORDER BY posts.created_at DESC, posts.id DESC
             LIMIT 30
-        ''', (viewer_id, pattern)).fetchall()
+        ''', (viewer_id, viewer_id, pattern)).fetchall()
 
     return render_template('search.html', q=q, users=users, posts=posts)
 
@@ -600,8 +668,101 @@ def toggle_like(post_id):
         FROM posts WHERE posts.id = ?
     ''', (user['id'], post_id)).fetchone()
 
-    return render_template('_like_button.html', post=row)
+    return render_template(
+        '_like_button.html', post=row, just_liked=not already_liked
+    )
 
+@app.route('/post/<int:post_id>/save', methods=['POST'])
+def toggle_save(post_id):
+    """Сохраняет или убирает пост из закладок (HTMX -> _save_button.html)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+
+    already_saved = conn.execute(
+        'SELECT 1 FROM saved_posts WHERE post_id = ? AND user_id = ?',
+        (post_id, user['id'])
+    ).fetchone()
+
+    if already_saved:
+        conn.execute(
+            'DELETE FROM saved_posts WHERE post_id = ? AND user_id = ?',
+            (post_id, user['id'])
+        )
+        conn.commit()
+        if request.args.get('from_saved') == '1':
+            total = conn.execute(
+                'SELECT COUNT(*) FROM saved_posts WHERE user_id = ?', (user['id'],)
+            ).fetchone()[0]
+            word = plural_filter(total, 'запись', 'записи', 'записей')
+            return (
+                f'<p id="saved-count" hx-swap-oob="outerHTML" '
+                f'class="text-xs text-gray-500 mt-0.5">{total} {word} в закладках</p>'
+            )
+    else:
+        conn.execute(
+            'INSERT INTO saved_posts (user_id, post_id, created_at) VALUES (?, ?, ?)',
+            (user['id'], post_id, datetime.now().isoformat(timespec='seconds'))
+        )
+        conn.commit()
+
+    row = conn.execute('''
+        SELECT posts.id,
+               EXISTS (
+                   SELECT 1 FROM saved_posts
+                   WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+               ) AS saved
+        FROM posts WHERE posts.id = ?
+    ''', (user['id'], post_id)).fetchone()
+    return render_template('_save_button.html', post=row)
+
+
+@app.route('/saved')
+def saved_posts_list():
+    """Страница сохранённых публикаций пользователя (постранично)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    page = request.args.get('page', 1, type=int) or 1
+    page = max(page, 1)
+
+    conn = get_db()
+    total = conn.execute(
+        'SELECT COUNT(*) FROM saved_posts WHERE user_id = ?', (user['id'],)
+    ).fetchone()[0]
+    total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
+    page = min(page, total_pages)
+    offset = (page - 1) * POSTS_PER_PAGE
+
+    posts = conn.execute('''
+        SELECT posts.*, users.username, users.full_name, users.avatar_path,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+               EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE likes.post_id = posts.id AND likes.user_id = ?
+               ) AS liked,
+               1 AS saved
+        FROM saved_posts
+        JOIN posts ON saved_posts.post_id = posts.id
+        JOIN users ON posts.user_id = users.id
+        WHERE saved_posts.user_id = ?
+        ORDER BY saved_posts.id DESC
+        LIMIT ? OFFSET ?
+    ''', (user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
+
+    return render_template(
+        'saved.html', posts=posts, page=page, total_pages=total_pages,
+        total=total, on_saved_page=True,
+    )
 
 # ---------------------------------------------------------------------------
 # Комментарии
@@ -788,23 +949,31 @@ def upload_avatar(username):
                 if img is None:
                     error = 'Это не похоже на картинку'
                 else:
-                    # Квадратный центр-кроп: короткая сторона целиком,
-                    # лишнее срезаем симметрично (лицо обычно в центре).
-                    w, h = img.size
-                    side = min(w, h)
-                    left, top = (w - side) // 2, (h - side) // 2
-                    img = img.crop((left, top, left + side, top + side))
-                    if side > AVATAR_SIZE:
-                        # thumbnail только уменьшает — маленькие не растягиваем
-                        img.thumbnail((AVATAR_SIZE, AVATAR_SIZE))
-                    # JPEG не умеет альфу и палитры — конвертируем в RGB
-                    # (GIF/PNG часто палитровые или с прозрачностью).
-                    img = img.convert('RGB')
-
-                    name = f'{secrets.token_hex(16)}.jpg'
                     dir_path = os.path.join(app.static_folder, 'uploads', 'avatars')
                     os.makedirs(dir_path, exist_ok=True)
-                    img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
+
+                    if img.format == 'GIF' and getattr(img, 'is_animated', False):
+                        # Анимацию оставляем нетронутой (лимит 2 МБ уже проверен),
+                        # круглую обрезку сделает CSS object-cover в _avatar.html.
+                        name = f'{secrets.token_hex(16)}.gif'
+                        file.seek(0)
+                        file.save(os.path.join(dir_path, name))
+                    else:
+                        # Квадратный центр-кроп: короткая сторона целиком,
+                        # лишнее срезаем симметрично (лицо обычно в центре).
+                        w, h = img.size
+                        side = min(w, h)
+                        left, top = (w - side) // 2, (h - side) // 2
+                        img = img.crop((left, top, left + side, top + side))
+                        if side > AVATAR_SIZE:
+                            # thumbnail только уменьшает — маленькие не растягиваем
+                            img.thumbnail((AVATAR_SIZE, AVATAR_SIZE))
+                        # JPEG не умеет альфу и палитры — конвертируем в RGB
+                        # (GIF/PNG часто палитровые или с прозрачностью).
+                        img = img.convert('RGB')
+
+                        name = f'{secrets.token_hex(16)}.jpg'
+                        img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
 
                     # Старый файл — в мусор, чтобы uploads не пухли.
                     if profile['avatar_path']:
@@ -833,6 +1002,125 @@ def upload_avatar(username):
         error=error,
     )
 
+@app.route('/profile/<username>/cover', methods=['POST'])
+def upload_cover(username):
+    """Загрузка обложки на СВОЁМ профиле (HTMX -> partial _profile_cover.html)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    if user['username'] != username:
+        abort(403)
+
+    conn = get_db()
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not profile:
+        abort(404)
+
+    cover_error = None
+    file = request.files.get('cover')
+
+    if not file or not file.filename:
+        cover_error = 'Файл не выбран'
+    else:
+        ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+        if ext not in ALLOWED_AVATAR_EXTS:
+            cover_error = ('Разрешены только картинки: '
+                           + ', '.join(sorted(ALLOWED_AVATAR_EXTS)))
+        else:
+            file.seek(0, 2)
+            if file.tell() > MAX_COVER_BYTES:
+                cover_error = f'Файл больше {MAX_COVER_BYTES // (1024 * 1024)} МБ'
+            else:
+                file.seek(0)
+                try:
+                    img = Image.open(file)
+                    img.load()
+                except (UnidentifiedImageError, OSError):
+                    img = None
+
+                if img is None:
+                    cover_error = 'Это не похоже на картинку'
+                else:
+                    dir_path = os.path.join(app.static_folder, 'uploads', 'covers')
+                    os.makedirs(dir_path, exist_ok=True)
+
+                    if img.format == 'GIF' and getattr(img, 'is_animated', False):
+                        name = f'{secrets.token_hex(16)}.gif'
+                        file.seek(0)
+                        file.save(os.path.join(dir_path, name))
+                    else:
+                        img = ImageOps.exif_transpose(img)
+                        # Центр-кроп под пропорции обложки 1200x360 (10:3)
+                        w, h = img.size
+                        target_ratio = COVER_WIDTH / COVER_HEIGHT
+                        if w / h > target_ratio:
+                            new_w = int(h * target_ratio)
+                            left = (w - new_w) // 2
+                            img = img.crop((left, 0, left + new_w, h))
+                        else:
+                            new_h = int(w / target_ratio)
+                            top = (h - new_h) // 2
+                            img = img.crop((0, top, w, top + new_h))
+
+                        img.thumbnail((COVER_WIDTH, COVER_HEIGHT))
+                        img = img.convert('RGB')
+
+                        name = f'{secrets.token_hex(16)}.jpg'
+                        img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
+
+                    if profile['cover_path']:
+                        try:
+                            os.remove(os.path.join(app.static_folder,
+                                                   profile['cover_path']))
+                        except OSError:
+                            pass
+
+                    conn.execute(
+                        'UPDATE users SET cover_path = ? WHERE id = ?',
+                        (f'uploads/covers/{name}', profile['id'])
+                    )
+                    conn.commit()
+
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    return render_template(
+        '_profile_cover.html', user=profile, cover_error=cover_error
+    )
+
+
+@app.route('/profile/<username>/cover/delete', methods=['POST'])
+def delete_cover(username):
+    """Убирает обложку профиля обратно к стандартному градиенту."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    if user['username'] != username:
+        abort(403)
+
+    conn = get_db()
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not profile:
+        abort(404)
+
+    if profile['cover_path']:
+        try:
+            os.remove(os.path.join(app.static_folder, profile['cover_path']))
+        except OSError:
+            pass
+        conn.execute(
+            'UPDATE users SET cover_path = NULL WHERE id = ?', (profile['id'],)
+        )
+        conn.commit()
+
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    return render_template('_profile_cover.html', user=profile)
 
 @app.route('/profile/<username>/edit', methods=['GET', 'POST'])
 def profile_edit(username):
@@ -911,17 +1199,22 @@ def profile_edit(username):
 # ---------------------------------------------------------------------------
 
 def _friend_button_response(target):
-    """Общий хвост всех трёх роутов-действий: свежий фрагмент кнопки.
-
-    Состояние пересчитывается из базы ПОСЛЕ действия — фрагмент всегда
-    честный, даже если кнопка на экране устарела (двойной клик, вторая
-    вкладка): UI «самозалечивается»."""
+    """Общий хвост роутов дружбы: кнопка + живой счётчик друзей через hx-swap-oob."""
+    conn = get_db()
     state = friendship_state(
-        get_db(),
+        conn,
         current_user()['id'] if current_user() else 0,
         target['id'],
     )
-    return render_template('_friend_button.html', f_user=target, f_state=state)
+    friends_count = conn.execute('''
+        SELECT COUNT(*) FROM friendships
+        WHERE status = 'accepted'
+          AND (requester_id = ? OR addressee_id = ?)
+    ''', (target['id'], target['id'])).fetchone()[0]
+    return render_template(
+        '_friend_button.html', f_user=target, f_state=state,
+        friends_count=friends_count, oob_friends_count=True,
+    )
 
 
 @app.route('/friend/<username>', methods=['POST'])
@@ -1130,13 +1423,17 @@ def profile(username):
                EXISTS (
                    SELECT 1 FROM likes
                    WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked
+               ) AS liked,
+               EXISTS (
+                   SELECT 1 FROM saved_posts
+                   WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+               ) AS saved
         FROM posts
         JOIN users ON posts.user_id = users.id
         WHERE posts.user_id = ?
-        ORDER BY posts.created_at DESC, posts.id DESC
+        ORDER BY (posts.id = ?) DESC, posts.created_at DESC, posts.id DESC
         LIMIT ? OFFSET ?
-    ''', (viewer_id, user['id'], POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
+    ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
 
     # Друзья: счётчик показываем всем, состояние — для кнопки на чужом
     # профиле (сам partial по состоянию решает, что рисовать; анониму
@@ -1153,6 +1450,8 @@ def profile(username):
         page=page, total_pages=total_pages,
         friends_count=friends_count,
         friend_state=friendship_state(conn, viewer_id, user['id']),
+        on_profile_wall=True,
+        pinned_post_id=user['pinned_post_id'],
     )
 
 # ---------------------------------------------------------------------------
@@ -1189,11 +1488,15 @@ def post_detail(post_id):
                EXISTS (
                    SELECT 1 FROM likes
                    WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked
+               ) AS liked,
+               EXISTS (
+                   SELECT 1 FROM saved_posts
+                   WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+               ) AS saved
         FROM posts
         JOIN users ON posts.user_id = users.id
         WHERE posts.id = ?
-    ''', (viewer_id, post_id)).fetchone()
+    ''', (viewer_id, viewer_id, post_id)).fetchone()
     if not post:
         abort(404)
     return render_template('post_detail.html', post=post)
@@ -1252,16 +1555,20 @@ def _get_dialogs(conn, user_id):
         ORDER BY m.id DESC
     ''', (user_id, user_id, user_id, user_id, user_id)).fetchall()
 
-
 def _get_thread(conn, user_id, partner_id):
-    """Последние 100 сообщений в диалоге (от новых к старым для flex-col-reverse)."""
+    """Последние 100 сообщений в диалоге с подтянутой цитатой ответа."""
     return conn.execute('''
-        SELECT messages.*, users.username, users.full_name
-        FROM messages
-        JOIN users ON messages.sender_id = users.id
-        WHERE (messages.sender_id = ? AND messages.receiver_id = ?)
-           OR (messages.sender_id = ? AND messages.receiver_id = ?)
-        ORDER BY messages.id DESC
+        SELECT m.*,
+               u.username, u.full_name,
+               r.content AS reply_content,
+               ru.full_name AS reply_author
+        FROM messages m
+        JOIN users u ON m.sender_id = u.id
+        LEFT JOIN messages r ON m.reply_to_id = r.id
+        LEFT JOIN users ru ON r.sender_id = ru.id
+        WHERE (m.sender_id = ? AND m.receiver_id = ?)
+           OR (m.sender_id = ? AND m.receiver_id = ?)
+        ORDER BY m.id DESC
         LIMIT 100
     ''', (user_id, partner_id, partner_id, user_id)).fetchall()
 
@@ -1279,7 +1586,7 @@ def messages_inbox():
 
 @app.route('/messages/<username>', methods=['GET', 'POST'])
 def chat(username):
-    """Переписка с пользователем <username> + HTMX-поллинг (?partial=1)."""
+    """Переписка с <username>: отправка (с reply_to_id) + 204-поллинг."""
     user = current_user()
     if not user:
         return redirect(url_for('login'))
@@ -1295,11 +1602,24 @@ def chat(username):
 
     if request.method == 'POST':
         content = request.form.get('content', '').strip()
+        reply_to_id = request.form.get('reply_to_id', type=int)
+
+        # Проверяем, что цитируемое сообщение принадлежит именно этому диалогу
+        if reply_to_id:
+            valid_reply = conn.execute('''
+                SELECT id FROM messages
+                WHERE id = ?
+                  AND ((sender_id = ? AND receiver_id = ?)
+                    OR (sender_id = ? AND receiver_id = ?))
+            ''', (reply_to_id, user['id'], partner['id'], partner['id'], user['id'])).fetchone()
+            if not valid_reply:
+                reply_to_id = None
+
         if content and len(content) <= COMMENTS_MAX_LEN:
             conn.execute(
-                'INSERT INTO messages (sender_id, receiver_id, content, is_read, created_at) '
-                'VALUES (?, ?, ?, 0, ?)',
-                (user['id'], partner['id'], content,
+                'INSERT INTO messages (sender_id, receiver_id, content, reply_to_id, is_read, created_at) '
+                'VALUES (?, ?, ?, ?, 0, ?)',
+                (user['id'], partner['id'], content, reply_to_id,
                  datetime.now().isoformat(timespec='seconds'))
             )
             conn.commit()
@@ -1310,7 +1630,6 @@ def chat(username):
             )
         return redirect(url_for('chat', username=username))
 
-    # Открыли чат (или сработал опрос) — помечаем входящие от собеседника прочитанными
     conn.execute(
         'UPDATE messages SET is_read = 1 '
         'WHERE sender_id = ? AND receiver_id = ? AND is_read = 0',
@@ -1320,9 +1639,14 @@ def chat(username):
 
     thread = _get_thread(conn, user['id'], partner['id'])
     if request.args.get('partial') == '1':
-        after = request.args.get('after', type=int)
         latest_id = thread[0]['id'] if thread else 0
-        if after is not None and latest_id == after:
+        current_sig = f'{len(thread)}-{latest_id}'
+        sig = request.args.get('sig')
+        after = request.args.get('after', type=int)
+
+        if sig is not None and sig == current_sig:
+            return '', 204
+        if sig is None and after is not None and latest_id == after:
             return '', 204
         return render_template(
             '_messages_thread.html', partner=partner, thread=thread
@@ -1332,6 +1656,41 @@ def chat(username):
     return render_template(
         'messages.html', dialogs=dialogs, partner=partner, thread=thread
     )
+
+
+@app.route('/messages/delete/<int:msg_id>', methods=['POST'])
+def delete_message(msg_id):
+    """Удаление своего сообщения из диалога (HTMX -> свежий тред)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    msg = conn.execute(
+        'SELECT id, sender_id, receiver_id FROM messages WHERE id = ?',
+        (msg_id,)
+    ).fetchone()
+    if not msg:
+        abort(404)
+    if msg['sender_id'] != user['id']:
+        abort(403)
+
+    partner = conn.execute(
+        'SELECT * FROM users WHERE id = ?', (msg['receiver_id'],)
+    ).fetchone()
+
+    conn.execute(
+        'UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ?', (msg_id,)
+    )
+    conn.execute('DELETE FROM messages WHERE id = ?', (msg_id,))
+    conn.commit()
+
+    if request.headers.get('HX-Request'):
+        thread = _get_thread(conn, user['id'], partner['id'])
+        return render_template(
+            '_messages_thread.html', partner=partner, thread=thread
+        )
+    return redirect(url_for('chat', username=partner['username']))
 
 # ---------------------------------------------------------------------------
 # Авторизация
@@ -1349,6 +1708,11 @@ def register():
         if not (username and full_name and password):
             return render_template(
                 'register.html', error='Заполните все поля'
+            )
+        if not re.fullmatch(r'[a-z0-9_]{3,30}', username):
+            return render_template(
+                'register.html',
+                error='Никнейм: 3–30 символов, только латиница, цифры и _',
             )
         if len(password) < 4:
             return render_template(

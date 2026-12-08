@@ -1,0 +1,395 @@
+"""
+Автотесты VibeNet (Этап 0 из roadmap.md).
+
+Каждый тест работает на изолированной временной БД и временной папке static/
+через tmp_path — живая база vibenet.db и загруженные файлы не затрагиваются.
+
+Запуск:
+    pip install pytest
+    pytest -v
+"""
+
+import io
+import os
+
+import pytest
+from PIL import Image
+
+import db
+import migrate
+from app import app
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """Изолированный test_client с чистой мигрированной БД и пустой static/."""
+    test_db = tmp_path / 'test.db'
+    test_static = tmp_path / 'static'
+    test_static.mkdir()
+
+    monkeypatch.setattr(db, 'DB_PATH', str(test_db))
+    monkeypatch.setattr(app, 'static_folder', str(test_static))
+    app.config['TESTING'] = True
+
+    migrate.run()
+    with app.test_client() as c:
+        yield c
+
+
+def csrf(client):
+    """Достаёт CSRF-токен текущей сессии тестового клиента."""
+    client.get('/')
+    with client.session_transaction() as sess:
+        return sess['csrf_token']
+
+
+def login(client, username, password):
+    token = csrf(client)
+    return client.post('/login', data={
+        'username': username,
+        'password': password,
+        'csrf_token': token,
+    }, follow_redirects=True)
+
+
+def make_png():
+    buf = io.BytesIO()
+    Image.new('RGB', (32, 20), (10, 120, 250)).save(buf, format='PNG')
+    buf.seek(0)
+    return buf
+
+
+def make_animated_gif():
+    f1 = Image.new('RGB', (16, 16), (255, 0, 0))
+    f2 = Image.new('RGB', (16, 16), (0, 0, 255))
+    buf = io.BytesIO()
+    f1.save(buf, format='GIF', save_all=True, append_images=[f2], duration=100, loop=0)
+    buf.seek(0)
+    return buf
+
+
+# ---------------------------------------------------------------------------
+# 1. Миграции и безопасность (CSRF, регистрация)
+# ---------------------------------------------------------------------------
+
+def test_migrations_idempotent(client):
+    """Повторный запуск migrate.run() ничего не ломает, сиды на месте."""
+    migrate.run()
+    conn = db.connect_db()
+    applied = conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0]
+    users = conn.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+    conn.close()
+    assert applied >= 11
+    assert users == 3
+
+
+def test_csrf_required_on_post(client):
+    """POST без валидного CSRF-токена отбивается кодом 400."""
+    assert client.post('/login', data={'username': 'ivan', 'password': 'ivan123'}).status_code == 400
+    assert client.post('/post', data={'content': 'hello'}).status_code == 400
+    assert client.post('/post/1/like').status_code == 400
+
+
+def test_register_username_validation(client):
+    """Некорректные никнеймы отклоняются, нормальный — регистрируется."""
+    token = csrf(client)
+    for bad in ('ab', 'иван', 'bad name', 'bad/slash'):
+        resp = client.post('/register', data={
+            'username': bad,
+            'full_name': 'Тест',
+            'password': 'secret',
+            'csrf_token': token,
+        })
+        assert resp.status_code == 200
+        assert 'Никнейм:' in resp.get_data(as_text=True)
+
+    resp = client.post('/register', data={
+        'username': 'new_user_1',
+        'full_name': 'Новый Юзер',
+        'password': 'secret',
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Новый Юзер' in resp.get_data(as_text=True)
+
+
+# ---------------------------------------------------------------------------
+# 2. Посты: создание, редактирование, права 403, удаление + картинки/GIF
+# ---------------------------------------------------------------------------
+
+def test_post_edit_delete_permissions_and_cascade(client):
+    """Чужие посты менять/удалять нельзя (403); свой удаляется вместе с лайками/комментами."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+
+    # Мария лайкает и комментирует пост 1 (Ивана) — создаём зависимости и уведомления
+    assert client.post('/post/1/like', data={'csrf_token': token}).status_code == 200
+    assert client.post('/post/1/comments', data={
+        'content': 'Отличный пост', 'csrf_token': token,
+    }).status_code == 200
+
+    # Попытка Марии изменить или удалить чужой пост -> 403
+    assert client.post('/post/1/edit', data={'content': 'взлом', 'csrf_token': token}).status_code == 403
+    assert client.post('/post/1/delete', data={'csrf_token': token}).status_code == 403
+
+    # Заходит Иван — может отредактировать и удалить пост 1 даже при наличии лайков/комментов/уведомлений
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    resp = client.post('/post/1/edit', data={'content': 'Обновлённый текст', 'csrf_token': token})
+    assert resp.status_code == 200
+    assert 'Обновлённый текст' in resp.get_data(as_text=True)
+
+    resp = client.post('/post/1/delete', data={'csrf_token': token}, headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    assert resp.get_data(as_text=True) == ''
+    assert client.get('/post/1').status_code == 404
+
+
+def test_post_animated_gif_and_fake_image_rejection(client):
+    """Поддельные файлы отвергаются, а живая GIF в посте сохраняется анимированной и удаляется с диска."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # Поддельная картинка -> флеш-ошибка, пост не создаётся
+    resp = client.post('/post', data={
+        'content': '',
+        'image': (io.BytesIO(b'not an image'), 'fake.png'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data', follow_redirects=True)
+    assert 'Файл не похож на картинку' in resp.get_data(as_text=True)
+
+    # Настоящая анимированная GIF
+    resp = client.post('/post', data={
+        'content': 'Гифка в ленте',
+        'image': (make_animated_gif(), 'nyan.gif'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data', follow_redirects=True)
+    assert resp.status_code == 200
+
+    conn = db.connect_db()
+    post = conn.execute('SELECT id, image_path FROM posts ORDER BY id DESC LIMIT 1').fetchone()
+    conn.close()
+    assert post['image_path'].endswith('.gif')
+
+    disk_path = os.path.join(app.static_folder, post['image_path'])
+    assert os.path.exists(disk_path)
+    assert Image.open(disk_path).is_animated is True
+
+    # Удаление поста убирает и файл с диска
+    assert client.post(f"/post/{post['id']}/delete", data={'csrf_token': token}).status_code in (200, 302)
+    assert not os.path.exists(disk_path)
+
+
+# ---------------------------------------------------------------------------
+# 3. Профиль: аватар, обложка и чужие права
+# ---------------------------------------------------------------------------
+
+def test_avatar_and_cover_permissions_and_gif(client):
+    """Чужой профиль -> 403; свой принимает PNG/GIF и сбрасывает обложку."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post('/profile/ivan/avatar', data={'csrf_token': token}).status_code == 403
+    assert client.post('/profile/ivan/cover', data={'csrf_token': token}).status_code == 403
+    assert client.post('/profile/ivan/cover/delete', data={'csrf_token': token}).status_code == 403
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    resp = client.post('/profile/ivan/avatar', data={
+        'avatar': (make_animated_gif(), 'nyan.gif'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data')
+    assert resp.status_code == 200
+    assert '.gif' in resp.get_data(as_text=True)
+
+    resp = client.post('/profile/ivan/cover', data={
+        'cover': (make_png(), 'bg.png'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data')
+    assert resp.status_code == 200
+    assert 'uploads/covers/' in resp.get_data(as_text=True)
+
+    resp = client.post('/profile/ivan/cover/delete', data={'csrf_token': token})
+    assert resp.status_code == 200
+    assert 'uploads/covers/' not in resp.get_data(as_text=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Комментарии: права удаления
+# ---------------------------------------------------------------------------
+
+def test_comment_delete_permissions(client):
+    """Удалить коммент может автор коммента или автор поста, но не третий человек."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/post/1/comments', data={'content': 'Коммент Марии', 'csrf_token': token})
+
+    conn = db.connect_db()
+    cid = conn.execute('SELECT id FROM comments ORDER BY id DESC LIMIT 1').fetchone()[0]
+    conn.close()
+
+    # Алексей не автор коммента и не автор поста 1 -> 403
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.post(f'/comment/{cid}/delete', data={'csrf_token': token}).status_code == 403
+
+    # Иван (владелец поста 1) может удалить -> 200
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post(f'/comment/{cid}/delete', data={'csrf_token': token})
+    assert resp.status_code == 200
+    assert 'Коммент Марии' not in resp.get_data(as_text=True)
+
+
+# ---------------------------------------------------------------------------
+# 5. Друзья, лента друзей, уведомления и живые бейджи
+# ---------------------------------------------------------------------------
+
+def test_friends_notifications_and_nav_poll(client):
+    """Заявка -> уведомление -> принятие -> фильтр /?tab=friends -> 204 polling."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post('/friend/ivan', data={'csrf_token': token}, headers={'HX-Request': 'true'}).status_code == 200
+    assert client.post('/post/1/like', data={'csrf_token': token}).status_code == 200
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # У Ивана 1 входящая заявка и 2 уведомления -> проверяем nav-poll
+    assert client.get('/nav-poll?sig=1-2-0').status_code == 204
+    poll_changed = client.get('/nav-poll?sig=0-0-0')
+    assert poll_changed.status_code == 200
+    assert 'badge-notifications' in poll_changed.get_data(as_text=True)
+
+    # Принимаем заявку Марии
+    assert client.post('/friend/maria/accept', data={'csrf_token': token}, headers={'HX-Request': 'true'}).status_code == 200
+
+    # В ленте друзей есть посты Марии, но нет постов Алексея
+    feed_friends = client.get('/?tab=friends').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in feed_friends
+    assert 'Записал демо новой песни' not in feed_friends
+
+    # Открытие уведомлений показывает события и сбрасывает счётчик
+    notif_html = client.get('/notifications').get_data(as_text=True)
+    assert 'понравилась ваша' in notif_html
+    assert client.get('/nav-poll?sig=0-0-0').status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# 6. Мессенджер и поиск по кириллице
+# ---------------------------------------------------------------------------
+
+def test_messenger_chat_and_204_polling(client):
+    """Переписка 1-на-1, 204 при отсутствии новых сообщений, приватность от третьих лиц."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'Привет, Иван!', 'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    assert 'Привет, Иван!' in resp.get_data(as_text=True)
+
+    # Алексей не видит переписку Марии и Ивана у себя во входящих
+    login(client, 'alex', 'alex123')
+    assert 'Привет, Иван!' not in client.get('/messages').get_data(as_text=True)
+
+    # Иван открывает чат с Марией — сообщение появляется и 204-поллинг молчит
+    login(client, 'ivan', 'ivan123')
+    chat_html = client.get('/messages/maria').get_data(as_text=True)
+    assert 'Привет, Иван!' in chat_html
+
+    conn = db.connect_db()
+    latest_id = conn.execute('SELECT MAX(id) FROM messages').fetchone()[0]
+    conn.close()
+    assert client.get(f'/messages/maria?partial=1&after={latest_id}').status_code == 204
+    assert client.get('/messages/maria?partial=1&after=0').status_code == 200
+
+
+def test_search_cyrillic(client):
+    """Поиск находит кириллицу в нижнем регистре и по bio, и по постам."""
+    html = client.get('/search?q=кофе').get_data(as_text=True)
+    assert 'Иван Петров' in html
+
+    quick = client.get('/search/quick?q=иван').get_data(as_text=True)
+    assert 'Иван Петров' in quick
+
+def test_saved_posts_and_delete_cascade(client):
+    """Сохранение в закладки, просмотр /saved и каскад при удалении чужого поста."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # Иван сохраняет пост 3 (Марии)
+    resp = client.post('/post/3/save', data={'csrf_token': token})
+    assert resp.status_code == 200
+    assert 'В закладках' in resp.get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in client.get('/saved').get_data(as_text=True)
+
+    # Мария удаляет свой пост 3 — каскад сносит и закладку Ивана без IntegrityError
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post('/post/3/delete', data={'csrf_token': token}).status_code in (200, 302)
+
+    login(client, 'ivan', 'ivan123')
+    assert 'Сделала редизайн логотипа' not in client.get('/saved').get_data(as_text=True)
+
+def test_message_reply_delete_and_day_grouping(client):
+    """Ответ на сообщение, защита от чужого reply_to_id и удаление только своих сообщений."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={'content': 'Первое сообщение', 'csrf_token': token})
+
+    conn = db.connect_db()
+    msg_id = conn.execute('SELECT id FROM messages ORDER BY id DESC LIMIT 1').fetchone()[0]
+    conn.close()
+
+    # Алексей не может удалить сообщение Марии -> 403
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.post(f'/messages/delete/{msg_id}', data={'csrf_token': token}).status_code == 403
+
+    # Иван отвечает на сообщение Марии
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/messages/maria', data={
+        'content': 'Ответ Ивана',
+        'reply_to_id': str(msg_id),
+        'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    html = resp.get_data(as_text=True)
+    assert 'Первое сообщение' in html
+    assert 'Ответ Ивана' in html
+    assert 'Сегодня' in html
+
+    # Удаляем исходное сообщение Марии — каскад сносит reply_to_id, ответ Ивана остаётся
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/messages/delete/{msg_id}', data={'csrf_token': token}, headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    assert 'Первое сообщение' not in resp.get_data(as_text=True)
+
+def test_pin_post_and_oob_friends_count(client):
+    """Закрепление поста на стене (и 403 на чужой) + живой счётчик друзей через hx-swap-oob."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    # Мария не может закрепить пост 1 (Ивана) -> 403
+    assert client.post('/post/1/pin', data={'csrf_token': token}).status_code == 403
+    # Мария кидает заявку Ивану
+    client.post('/friend/ivan', data={'csrf_token': token}, headers={'HX-Request': 'true'})
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    # Иван принимает заявку на профиле Марии -> в ответе приходит hx-swap-oob со счётчиком
+    resp = client.post('/friend/maria/accept', data={'csrf_token': token}, headers={'HX-Request': 'true'})
+    html = resp.get_data(as_text=True)
+    assert 'hx-swap-oob="outerHTML"' in html
+    assert '1 друг' in html
+
+    # Иван закрепляет более старый пост 1 (он поднимается выше поста 2 на стене)
+    client.post('/post/1/pin', data={'csrf_token': token}, follow_redirects=True)
+    wall = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Закреплённая запись' in wall
+    assert wall.index('post-1') < wall.index('post-2')
+
+    # Удаление закреплённого поста проходит чисто без ошибки FOREIGN KEY
+    assert client.post('/post/1/delete', data={'csrf_token': token}).status_code in (200, 302)

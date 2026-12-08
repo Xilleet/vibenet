@@ -5,7 +5,7 @@
 
    2. Роуты friend_toggle / friend_accept / friend_decline возвращают её же
       как ответ на HTMX-запрос: hx-post бьёт в роут, а hx-target=
-      "#friend-btn-<username>" + hx-swap="outerHTML settle:150ms" меняют
+      "#friend-btn-<username>" + hx-swap="outerHTML settle:150ms transition:true" меняют
       кнопку на месте — как у лайка.
 
    У дружбы ЧЕТЫРЕ состояния, и все рисует сервер по f_state:
@@ -27,7 +27,7 @@
     <button type="button"
             hx-post="{{ url_for('friend_toggle', username=f_user.username) }}"
             hx-target="#friend-btn-{{ f_user.username }}"
-            hx-swap="outerHTML settle:150ms"
+            hx-swap="outerHTML settle:150ms transition:true"
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">Добавить в друзья</button>
     {% elif f_state == 'outgoing' %}
@@ -35,7 +35,7 @@
     <button type="button"
             hx-post="{{ url_for('friend_toggle', username=f_user.username) }}"
             hx-target="#friend-btn-{{ f_user.username }}"
-            hx-swap="outerHTML settle:150ms"
+            hx-swap="outerHTML settle:150ms transition:true"
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="mt-1 bg-gray-100 hover:bg-gray-200 text-gray-600 text-xs font-medium px-3 py-1.5 rounded-md transition">Отменить заявку</button>
     {% elif f_state == 'incoming' %}
@@ -44,13 +44,13 @@
     <button type="button"
             hx-post="{{ url_for('friend_accept', username=f_user.username) }}"
             hx-target="#friend-btn-{{ f_user.username }}"
-            hx-swap="outerHTML settle:150ms"
+            hx-swap="outerHTML settle:150ms transition:true"
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">Принять заявку</button>
     <button type="button"
             hx-post="{{ url_for('friend_decline', username=f_user.username) }}"
             hx-target="#friend-btn-{{ f_user.username }}"
-            hx-swap="outerHTML settle:150ms"
+            hx-swap="outerHTML settle:150ms transition:true"
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="ml-1 bg-gray-100 hover:bg-gray-200 text-gray-600 text-xs font-medium px-3 py-1.5 rounded-md transition">Отклонить</button>
     {% elif f_state == 'friends' %}
@@ -58,8 +58,17 @@
     <button type="button"
             hx-post="{{ url_for('friend_toggle', username=f_user.username) }}"
             hx-target="#friend-btn-{{ f_user.username }}"
-            hx-swap="outerHTML settle:150ms"
+            hx-swap="outerHTML settle:150ms transition:true"
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="mt-1 bg-gray-100 hover:bg-gray-200 text-gray-600 text-xs font-medium px-3 py-1.5 rounded-md transition">Удалить из друзей</button>
     {% endif %}
 </div>
+
+{% if oob_friends_count %}
+<a id="profile-friends-count"
+   hx-swap-oob="outerHTML"
+   href="{{ url_for('friends_list', username=f_user.username) }}"
+   class="hover:text-[#0077FF] hover:underline font-medium text-gray-700">
+    {{ friends_count }} {{ friends_count|plural('друг', 'друга', 'друзей') }}
+</a>
+{% endif %}

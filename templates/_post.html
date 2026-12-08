@@ -1,4 +1,9 @@
 <article id="post-{{ post.id }}" class="bg-white rounded-xl shadow-sm p-4 htmx-fade">
+{% if on_profile_wall and pinned_post_id == post.id %}
+ <div class="mb-2 flex items-center gap-1 text-[11px] font-medium text-[#0077FF]">
+     <span>&#128204; Закреплённая запись</span>
+ </div>
+ {% endif %}
     <header class="flex items-start justify-between gap-3 mb-3">
         <div class="flex items-center gap-3">
             {% with av_user=post, av_size='w-10 h-10 text-sm' %}
@@ -13,6 +18,14 @@
 
         {% if current_user and current_user['id'] == post.user_id %}
         <div class="flex items-center gap-3 text-xs text-gray-400">
+        {% if on_profile_wall %}
+         <form action="{{ url_for('pin_post', post_id=post.id) }}" method="post" class="inline">
+             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+             <button type="submit" class="hover:text-[#0077FF] transition">
+                 {{ 'Открепить' if pinned_post_id == post.id else 'Закрепить' }}
+             </button>
+         </form>
+         {% endif %}
             <button type="button"
                     hx-get="{{ url_for('edit_post', post_id=post.id) }}"
                     hx-target="#post-body-{{ post.id }}"
@@ -23,7 +36,7 @@
             <button type="button"
                     hx-post="{{ url_for('delete_post', post_id=post.id) }}"
                     hx-target="#post-{{ post.id }}"
-                    hx-swap="outerHTML"
+                    hx-swap="outerHTML swap:200ms"
                     hx-confirm="Удалить этот пост?"
                     hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
                     class="hover:text-red-600 transition">
@@ -38,8 +51,11 @@
     </div>
 
     <footer class="mt-3 pt-3 border-t border-gray-100">
-        {% include '_like_button.html' %}
-        <div id="comments-{{ post.id }}" class="mt-2">
+        <div class="flex flex-wrap items-center gap-2">
+         {% include '_like_button.html' %}
+         {% include '_save_button.html' %}
+        </div>
+        <div id="comments-{{ post.id }}" class="mt-2" style="view-transition-name: comments-{{ post.id }};">
             {% include '_comments_toggle.html' %}
         </div>
     </footer>

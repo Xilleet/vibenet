@@ -9,7 +9,7 @@
       без перезагрузки страницы.
 
    Ожидает в контексте post с полями id, like_count, liked. #}
-<div id="like-{{ post.id }}" class="mt-2 htmx-fade flex items-center">
+<div id="like-{{ post.id }}" class="htmx-fade flex items-center">
     {% if current_user %}
     {# Залогиненному — HTMX-кнопка. hx-vals кладёт CSRF-токен прямо
        в тело POST-запроса, поэтому общий before_request-фильтр его видит. #}
@@ -20,7 +20,8 @@
             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
             class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition
                    {% if post.liked %}border-[#0077FF]/40 bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}border-gray-200 text-gray-500 hover:border-gray-300{% endif %}">
-        ♥ {{ 'Нравится' if post.liked else 'Мне нравится' }}{% if post.like_count %} · {{ post.like_count }}{% endif %}
+        <span class="inline-block {% if just_liked %}heart-pop{% endif %}">♥</span>
+        {{ 'Нравится' if post.liked else 'Мне нравится' }}{% if post.like_count %} · {{ post.like_count }}{% endif %}
     </button>
     {% else %}
     {# Анониму кнопка не нужна — ведём на вход. #}

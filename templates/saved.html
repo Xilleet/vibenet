@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+
+{% block title %}Сохранённое · VibeNet{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+    <section class="bg-white rounded-xl border border-gray-200/80 shadow-sm p-4 flex items-center justify-between">
+        <div>
+            <h1 class="text-xl font-bold">Сохранённое</h1>
+            <p id="saved-count" class="text-xs text-gray-500 mt-0.5">
+                {{ total }} {{ total|plural('запись', 'записи', 'записей') }} в закладках
+            </p>
+        </div>
+        <a href="{{ url_for('feed') }}" class="text-xs text-[#0077FF] hover:underline">&larr; в ленту</a>
+    </section>
+
+    {% for post in posts %}
+    {% include '_post.html' %}
+    {% else %}
+    <section class="bg-white rounded-xl border border-gray-200/80 shadow-sm p-8 text-center">
+        <p class="text-sm text-gray-500 mb-2">В закладках пока пусто.</p>
+        <a href="{{ url_for('feed') }}" class="text-xs text-[#0077FF] hover:underline">Перейти в ленту и найти что-нибудь интересное</a>
+    </section>
+    {% endfor %}
+
+    {% if total_pages > 1 %}
+    <nav class="flex items-center justify-between bg-white rounded-xl shadow-sm px-4 py-3 text-sm">
+        {% if page > 1 %}
+        <a href="{{ url_for('saved_posts_list', page=page-1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
+        {% else %}
+        <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">&larr; Новее</span>
+        {% endif %}
+
+        <span class="text-gray-500">Страница {{ page }} из {{ total_pages }}</span>
+
+        {% if page < total_pages %}
+        <a href="{{ url_for('saved_posts_list', page=page+1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
+        {% else %}
+        <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">Старее &rarr;</span>
+        {% endif %}
+    </nav>
+    {% endif %}
+</div>
+{% endblock %}

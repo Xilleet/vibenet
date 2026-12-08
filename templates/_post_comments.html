@@ -1,7 +1,7 @@
 {# Развёрнутое состояние виджета комментариев: шапка + список + форма.
 
    Содержимое контейнера #comments-<id> меняют три пути (все через
-   hx-swap="innerHTML settle:150ms"), сам контейнер из DOM не удаляется:
+   hx-swap="innerHTML settle:150ms transition:true"), сам контейнер из DOM не удаляется:
 
    1. GET /post/<id>/comments — пилюля из _comments_toggle.html развернула
       ветку: ленивая загрузка, комментарии не тянутся вместе с лентой;
@@ -20,7 +20,7 @@
         <button type="button"
                 hx-get="{{ url_for('post_comments', post_id=post_id, state='collapsed') }}"
                 hx-target="#comments-{{ post_id }}"
-                hx-swap="innerHTML settle:150ms"
+                hx-swap="innerHTML settle:150ms transition:true"
                 class="text-xs text-gray-400 hover:text-gray-600 transition">свернуть &times;</button>
     </div>
 
@@ -39,7 +39,7 @@
                     <button type="button"
                             hx-post="{{ url_for('delete_comment', comment_id=c.id) }}"
                             hx-target="#comments-{{ post_id }}"
-                            hx-swap="innerHTML settle:150ms"
+                            hx-swap="innerHTML settle:150ms transition:true"
                             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
                             class="text-gray-400 hover:text-red-600 ml-2 transition">удалить</button>
                     {% endif %}
@@ -63,7 +63,7 @@
        partial — приземляется в контейнер через hx-target + hx-swap. #}
     <form hx-post="{{ url_for('post_comments', post_id=post_id) }}"
           hx-target="#comments-{{ post_id }}"
-          hx-swap="innerHTML settle:150ms"
+          hx-swap="innerHTML settle:150ms transition:true"
           class="flex gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <textarea name="content" rows="1" maxlength="2000" required

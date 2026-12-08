@@ -1,18 +1,72 @@
+{% set thread_sig = (thread|length) ~ '-' ~ (thread[0].id if thread else 0) %}
 <div id="chat-thread"
-     hx-get="{{ url_for('chat', username=partner.username, partial=1, after=thread[0].id if thread else 0) }}"
+     hx-get="{{ url_for('chat', username=partner.username, partial=1, sig=thread_sig) }}"
      hx-trigger="every 3s"
      hx-swap="outerHTML"
-     class="flex-1 overflow-y-auto p-4 flex flex-col-reverse gap-2.5">
+     class="flex-1 overflow-y-auto p-4 flex flex-col-reverse gap-2">
 {% for m in thread %}
     {% set mine = (m.sender_id == current_user['id']) %}
-    <div class="max-w-[78%] rounded-2xl px-3.5 py-2 text-sm
-                {% if mine %}ml-auto bg-[#0077FF] text-white rounded-br-sm{% else %}mr-auto bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
-        <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
-        <div class="text-[10px] mt-1 text-right {% if mine %}text-white/70{% else %}text-gray-400{% endif %}"
-             title="{{ m.created_at }}">
-            {{ m.created_at[11:16] }}
+    <div class="group max-w-[78%] {% if mine %}ml-auto{% else %}mr-auto{% endif %}">
+        <div class="rounded-2xl px-3.5 py-2 text-sm
+                    {% if mine %}md:min-w-[168px] bg-[#0077FF] text-white rounded-br-sm{% else %}md:min-w-[116px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
+            {% if m.reply_to_id and m.reply_content is not none %}
+            <div class="mb-1.5 pl-2 border-l-2 text-xs rounded-r py-0.5 pr-1.5
+                        {% if mine %}border-white/70 bg-white/15 text-white/95{% else %}border-[#0077FF] bg-white/80 text-gray-600{% endif %}">
+                <div class="font-medium truncate">{{ m.reply_author }}</div>
+                <div class="truncate opacity-85">{{ m.reply_content }}</div>
+            </div>
+            {% endif %}
+
+            <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
+
+            <div class="text-[10px] mt-1 flex items-center {% if mine %}justify-end text-white/75{% else %}justify-start text-gray-400{% endif %}">
+                <span title="{{ m.created_at }}">{{ m.created_at[11:16] }}</span>
+                <div class="grid grid-cols-[1fr] md:grid-cols-[0fr] md:group-hover:grid-cols-[1fr]
+                            md:opacity-0 md:group-hover:opacity-100
+                            md:pointer-events-none md:group-hover:pointer-events-auto
+                            ml-2 md:ml-0 md:group-hover:ml-2
+                            transition-all duration-200">
+                    <div class="min-w-0 overflow-hidden flex items-center gap-2 whitespace-nowrap">
+                        <button type="button"
+                                data-id="{{ m.id }}"
+                                data-author="{{ m.full_name }}"
+                                data-snippet="{{ m.content | truncate(80) }}"
+                                hx-on:click="
+                                    document.getElementById('reply-to-id').value = this.dataset.id;
+                                    document.getElementById('reply-author').textContent = 'Ответ для ' + this.dataset.author;
+                                    document.getElementById('reply-snippet').textContent = this.dataset.snippet;
+                                    document.getElementById('reply-bar').classList.remove('hidden');
+                                    document.getElementById('chat-input').focus();
+                                "
+                                class="hover:underline">
+                            Ответить
+                        </button>
+                        {% if mine %}
+                        <button type="button"
+                                hx-post="{{ url_for('delete_message', msg_id=m.id) }}"
+                                hx-target="#chat-thread"
+                                hx-swap="outerHTML"
+                                hx-confirm="Удалить сообщение?"
+                                hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                                class="hover:underline">
+                            Удалить
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
+
+    {# Из-за flex-col-reverse лента строится снизу вверх: плашка дня ставится ПОСЛЕ
+       самого раннего сообщения этого дня (чтобы визуально оказаться НАД ним). #}
+    {% if loop.last or (m.created_at[:10] != thread[loop.index0 + 1].created_at[:10]) %}
+    <div class="my-2 text-center">
+        <span class="inline-block bg-gray-100 text-gray-500 text-[11px] font-medium px-2.5 py-0.5 rounded-full">
+            {{ m.created_at | chat_day }}
+        </span>
+    </div>
+    {% endif %}
 {% else %}
     <p class="my-auto text-center text-xs text-gray-400">
         Сообщений пока нет — напишите первым!
