@@ -1,27 +1,27 @@
-{# Комментарии поста. Один partial для трёх ролей:
+{# Развёрнутое состояние виджета комментариев: шапка + список + форма.
 
-   1. GET /post/<id>/comments — кнопка «Комментарии» в ленте/на стене
-      подгружает его в #comments-<id> (hx-get + hx-swap="innerHTML"):
-      ленивая загрузка, без клика комментарии не тянутся.
+   Содержимое контейнера #comments-<id> меняют три пути (все через
+   hx-swap="innerHTML settle:150ms"), сам контейнер из DOM не удаляется:
 
-   2. POST /post/<id>/comments — та же страница после отправки формы:
-      hx-post заменяет содержимое контейнера на свежий список — новый
-      комментарий сразу виден, поле ввода уже пустое (это новый HTML).
-
-   3. «Свернуть» — hx-swap="delete": HTMX удаляет контейнер #comments-<id>
-      из DOM, содержимое ответа игнорируется.
+   1. GET /post/<id>/comments — пилюля из _comments_toggle.html развернула
+      ветку: ленивая загрузка, комментарии не тянутся вместе с лентой;
+   2. POST /post/<id>/comments — форма внутри ветки: контейнер получает
+      свежую ветку — новый комментарий сразу виден, поле ввода пустое
+      (это новый HTML, а не магия);
+   3. GET /post/<id>/comments?state=collapsed — «свернуть» в шапке: вместо
+      ветки в контейнер снова заливается свёрнутая пилюля — со свежим
+      счётчиком из базы.
 
    Ожидает в контексте post_id, comments (строки с username, full_name,
    content, created_at) и, возможно, error. #}
-
-<div class="space-y-3">
+<div class="htmx-fade space-y-3">
     <div class="flex items-center justify-between">
         <span class="text-xs font-medium text-gray-500">Комментарии · {{ comments|length }}</span>
         <button type="button"
-                hx-get="{{ url_for('post_comments', post_id=post_id) }}"
+                hx-get="{{ url_for('post_comments', post_id=post_id, state='collapsed') }}"
                 hx-target="#comments-{{ post_id }}"
-                hx-swap="delete"
-                class="text-xs text-gray-400 hover:text-gray-600">свернуть &times;</button>
+                hx-swap="innerHTML settle:150ms"
+                class="text-xs text-gray-400 hover:text-gray-600 transition">свернуть &times;</button>
     </div>
 
     {% if comments %}
@@ -55,7 +55,7 @@
        partial — приземляется в контейнер через hx-target + hx-swap. #}
     <form hx-post="{{ url_for('post_comments', post_id=post_id) }}"
           hx-target="#comments-{{ post_id }}"
-          hx-swap="innerHTML"
+          hx-swap="innerHTML settle:150ms"
           class="flex gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <textarea name="content" rows="1" maxlength="2000" required

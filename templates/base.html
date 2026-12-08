@@ -11,6 +11,16 @@
     <script src="https://unpkg.com/htmx.org@2.0.4"></script>
     <style>
         body { background-color: #EDEEF0; }
+
+        /* Простейшая анимация свапов HTMX — без строчки своего JS:
+           1) на свежевставленный фрагмент HTMX вешает класс .htmx-added
+              (opacity: 0 — элемент вставляется прозрачным);
+           2) модификатор settle:150ms у hx-swap держит класс заданное время;
+           3) когда класс снимается, CSS-переход .htmx-fade ниже плавно
+              проявляет элемент (opacity 0 -> 1).
+           Работает для ветки комментариев, свёрнутой пилюли и кнопки лайка. */
+        .htmx-added { opacity: 0; }
+        .htmx-fade  { transition: opacity .15s ease-out; }
     </style>
 </head>
 <body class="font-sans text-gray-900">

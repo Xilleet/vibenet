@@ -5,7 +5,7 @@ VibeNet — мини-соцсеть на Flask.
   GET  /                      — лента всех постов (постранично: /?page=N)
   POST /post                  — создать пост (только залогиненный)
   POST /post/<id>/like        — поставить/снять лайк (HTMX, ответ — фрагмент)
-  GET  /post/<id>/comments    — комментарии поста (HTMX, ленивая загрузка)
+  GET  /post/<id>/comments    — ветка комментариев (HTMX; ?state=collapsed — свёрнутая пилюля)
   POST /post/<id>/comments    — добавить комментарий (HTMX, ответ — фрагмент)
   GET  /profile/<username>   — страница пользователя, стена (постранично)
 
@@ -236,16 +236,24 @@ def toggle_like(post_id):
 
 @app.route('/post/<int:post_id>/comments', methods=['GET', 'POST'])
 def post_comments(post_id):
-    """Комментарии поста: GET отдаёт список, POST добавляет новый.
+    """Комментарии поста: GET отдаёт ветку (или свёрнутую пилюлю), POST добавляет.
 
-    Один маршрут на оба действия, и оба возвращают ОДИН И ТОТ ЖЕ partial
-    _post_comments.html — «список + форма». Отсюда простота на клиенте:
+    Виджет комментариев — самозаменяемый, по схеме кнопки лайка. У него
+    два состояния, и оба рендерит сервер:
 
-      * кнопка «Комментарии» в ленте (hx-get) заливает partial в
-        #comments-<id> — ленивая загрузка: без клика комментарии не тянутся;
-      * форма внутри partial (hx-post) бьёт сюда же — после вставки
-        контейнер получает свежий список, а поле ввода в нём уже пустое;
-      * «Свернуть» (hx-swap="delete") просто удаляет контейнер из DOM.
+      * свёрнуто   — пилюля «Комментарии · N» (_comments_toggle.html);
+      * развёрнуто — эта ветка (_post_comments.html): шапка со «свернуть»,
+        список и форма.
+
+    Клиент лишь меняет СОДЕРЖИМОЕ контейнера #comments-<id>
+    (hx-swap="innerHTML settle:150ms"), а сам контейнер из DOM не
+    удаляется никогда: развернул — получил ветку; свернул
+    (?state=collapsed) — снова пилюлю, зато со свежим счётчиком из базы;
+    отправил форму — свежую ветку с новым комментарием.
+
+    Раньше «свернуть» делал hx-swap="delete": контейнер исчезал из DOM,
+    и развернуть ветку повторно уже не получалось — цели у hx-target
+    больше не было.
 
     Комментарии идут от старых к новым (ASC), как в ВК: читать ветку
     сверху вниз естественно."""
@@ -255,6 +263,17 @@ def post_comments(post_id):
     ).fetchone()
     if not post:
         abort(404)
+
+    # Свёрнутое состояние: та же пилюля, что рендерится в ленте/на стене,
+    # только со свежим счётчиком из базы (ровно один COUNT).
+    if request.method == 'GET' and request.args.get('state') == 'collapsed':
+        comment_count = conn.execute(
+            'SELECT COUNT(*) FROM comments WHERE post_id = ?', (post_id,)
+        ).fetchone()[0]
+        return render_template(
+            '_comments_toggle.html',
+            post={'id': post_id, 'comment_count': comment_count},
+        )
 
     error = None
     if request.method == 'POST':

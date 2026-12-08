@@ -1,0 +1,24 @@
+{# Свёрнутое состояние виджета комментариев — «пилюля»-переключатель.
+
+   Виджет живёт в контейнере #comments-<id> (см. feed.html / profile.html)
+   и умеет два состояния, и ОБА рендерит сервер:
+
+     * свёрнуто   — эта пилюля (клик -> развернуть ветку);
+     * развёрнуто — _post_comments.html (его «свернуть» -> снова пилюля).
+
+   Пилюля самозаменяется по схеме кнопки лайка: hx-get запрашивает ветку,
+   hx-target="#comments-<id>" + hx-swap="innerHTML settle:150ms" заливают
+   её внутрь контейнера. Контейнер из DOM не удаляется НИКОГДА — «свернуть»
+   меняет его содержимое, а не убивает его (бага была именно в старом
+   hx-swap="delete": контейнер исчезал, и развернуть повторно было нечем).
+
+   Ожидает в контексте post с полями id и comment_count. #}
+<div class="htmx-fade">
+    <button type="button"
+            hx-get="{{ url_for('post_comments', post_id=post.id) }}"
+            hx-target="#comments-{{ post.id }}"
+            hx-swap="innerHTML settle:150ms"
+            class="inline-flex items-center gap-1.5 rounded-full border border-gray-200 px-3 py-1.5 text-xs text-gray-500 hover:border-gray-300 transition">
+        Комментарии{% if post.comment_count %} · {{ post.comment_count }}{% endif %}
+    </button>
+</div>
