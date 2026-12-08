@@ -28,9 +28,9 @@
     <div class="space-y-2">
         {% for c in comments %}
         <div class="flex gap-2">
-            <div class="w-7 h-7 rounded-full bg-[#0077FF]/90 text-white flex items-center justify-center text-[11px] font-semibold shrink-0">
-                {{ c.full_name[0] }}
-            </div>
+            {% with av_user=c, av_size='w-7 h-7 text-[11px]' %}
+            {% include '_avatar.html' %}
+            {% endwith %}
             <div class="min-w-0">
                 <p class="text-xs">
                     <a href="{{ url_for('profile', username=c.username) }}" class="font-medium hover:text-[#0077FF]">{{ c.full_name }}</a>

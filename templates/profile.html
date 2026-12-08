@@ -8,12 +8,30 @@
     <section class="bg-white rounded-xl shadow-sm overflow-hidden">
         <div class="h-24 bg-[#0077FF]"></div>
         <div class="px-4 pb-4 -mt-10 flex items-end gap-4">
-            <div class="w-20 h-20 rounded-full bg-[#0077FF] text-white flex items-center justify-center text-2xl font-semibold border-4 border-white">
-                {{ user.full_name[0] }}
-            </div>
+            {# Большой аватар профиля: av_id нужен как hx-target для формы загрузки #}
+            {% with av_user=user, av_size='w-20 h-20 text-2xl font-semibold border-4 border-white', av_id='avatar-' ~ user.username %}
+            {% include '_avatar.html' %}
+            {% endwith %}
             <div class="pb-2">
                 <h1 class="text-xl font-bold">{{ user.full_name }}</h1>
                 <p class="text-xs text-gray-500">@{{ user.username }} · на VibeNet с {{ user.created_at[:10] }}</p>
+                {# Загрузка аватарки — только на СВОЁМ профиле. HTMX умеет файлы:
+                   hx-encoding делает из формы multipart/form-data, ответ роута —
+                   свежий _avatar.html — заменяет большую аватарку на месте. #}
+                {% if current_user and current_user['username'] == user.username %}
+                <form hx-post="{{ url_for('upload_avatar', username=user.username) }}"
+                      hx-encoding="multipart/form-data"
+                      hx-target="#avatar-{{ user.username }}"
+                      hx-swap="outerHTML settle:150ms"
+                      class="mt-2 flex items-center gap-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="file" name="avatar" required
+                           accept="image/png,image/jpeg,image/gif,image/webp"
+                           class="text-xs text-gray-500 file:mr-2 file:py-1 file:px-2 file:rounded-md file:border-0 file:text-xs file:bg-[#0077FF]/10 file:text-[#0077FF] cursor-pointer">
+                    <button type="submit"
+                            class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">Загрузить</button>
+                </form>
+                {% endif %}
             </div>
         </div>
         {% if user.bio %}

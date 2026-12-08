@@ -8,6 +8,7 @@ VibeNet — мини-соцсеть на Flask.
   GET  /post/<id>/comments    — ветка комментариев (HTMX; ?state=collapsed — свёрнутая пилюля)
   POST /post/<id>/comments    — добавить комментарий (HTMX, ответ — фрагмент)
   GET  /profile/<username>   — страница пользователя, стена (постранично)
+  POST /profile/<username>/avatar — загрузить аватарку на своём профиле (HTMX)
 
   GET  /register              — форма регистрации
   POST /register              — создать нового пользователя
@@ -21,6 +22,7 @@ import secrets
 from datetime import datetime
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+from PIL import Image, UnidentifiedImageError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from db import close_db, get_db
@@ -33,6 +35,11 @@ app = Flask(__name__)
 # Для прода: python -c "import secrets; print(secrets.token_hex(32))"
 app.secret_key = os.environ.get('SECRET_KEY', 'vibenet-dev-secret-change-this-in-production')
 
+# Потолок тела ЛЮБОГО запроса (не только файлов): Werkzeug сравнивает
+# Content-Length и отбивает лишнее кодом 413 ещё ДО того, как данные
+# начнут читаться — серверу не придётся жрать гигабайт от «вежливого» клиента.
+app.config['MAX_CONTENT_LENGTH'] = 4 * 1024 * 1024  # 4 МБ
+
 # Один запрос — одно соединение с БД: get_db() кэширует его в flask.g,
 # а в конце запроса Flask сам вызывает close_db() (даже при исключении).
 app.teardown_appcontext(close_db)
@@ -44,6 +51,14 @@ POSTS_PER_PAGE = 10
 # честному пользователю хватит атрибута, а сервер проверяет ещё раз:
 # атрибуты подделываются запросом на раз.
 COMMENTS_MAX_LEN = 2000
+
+# Аватарки: разрешённые расширения, потолок размера и сторона итогового
+# квадрата. Расширение — только первый рубеж (его подделывают запросом
+# на раз), реальное содержимое проверяет PIL: Image.open не откроет
+# переименованный в .png мусор — упадёт с UnidentifiedImageError.
+ALLOWED_AVATAR_EXTS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
+MAX_AVATAR_BYTES = 2 * 1024 * 1024   # 2 МБ на файл
+AVATAR_SIZE = 256                    # центр-кроп до 256x256 JPEG
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +150,7 @@ def feed():
     viewer_id = current_user()['id'] if current_user() else 0
 
     posts = conn.execute('''
-        SELECT posts.*, users.username, users.full_name,
+        SELECT posts.*, users.username, users.full_name, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
                EXISTS (
@@ -297,7 +312,7 @@ def post_comments(post_id):
         # пустой content молча пропускается — как и в create_post
 
     comments = conn.execute('''
-        SELECT comments.*, users.username, users.full_name
+        SELECT comments.*, users.username, users.full_name, users.avatar_path
         FROM comments
         JOIN users ON comments.user_id = users.id
         WHERE comments.post_id = ?
@@ -306,6 +321,120 @@ def post_comments(post_id):
 
     return render_template(
         '_post_comments.html', post_id=post_id, comments=comments, error=error
+    )
+
+
+# ---------------------------------------------------------------------------
+# Аватарки
+# ---------------------------------------------------------------------------
+
+@app.route('/profile/<username>/avatar', methods=['POST'])
+def upload_avatar(username):
+    """Загрузка аватарки на СВОЁМ профиле. HTMX: ответ — partial _avatar.html.
+
+    Принцип хранения: БАЙТЫ — на диске (static/uploads/avatars/), в базе —
+    только ПУТЬ (users.avatar_path). Отсюда вся защита:
+
+      1. request.files достаёт файл из multipart/form-data (форма на своём
+         профиле шлёт его через hx-encoding — HTMX умеет файлы).
+      2. Три рубежа проверки: расширение по белому списку; размер до
+         обработки (seek/tell, не читая всё); РЕАЛЬНОЕ содержимое через PIL —
+         Image.open падает на переименованном в .png мусоре. Имени файла и
+         mimetype клиента не верим вообще.
+      3. Обработка: центр-кроп в квадрат + ужим до 256x256 JPEG — аватарка
+         не весит мегабайты и не портит вес страницы.
+      4. Имя файла СГЕНЕРИРОВАНО (secrets.token_hex): имя клиента не
+         используется никогда — оно может быть каким угодно, вплоть до
+         '../../app.py' (path traversal). Случайное имя заодно убивает
+         коллизии и сбрасывает кэш браузера при смене аватарки.
+      5. В базу пишем путь ОТНОСИТЕЛЬНЫЙ static/ — абсолютный привязал бы
+         приложение к конкретной машине. Старый файл удаляем, чтобы не
+         копить мусор."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    # Чужой профиль — не 404 (профиль-то существует), а 403: «есть, но не твоё».
+    if user['username'] != username:
+        abort(403)
+
+    conn = get_db()
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not profile:
+        abort(404)
+
+    error = None
+    file = request.files.get('avatar')
+
+    if not file or not file.filename:
+        error = 'Файл не выбран'
+    else:
+        ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+        if ext not in ALLOWED_AVATAR_EXTS:
+            error = ('Разрешены только картинки: '
+                     + ', '.join(sorted(ALLOWED_AVATAR_EXTS)))
+        else:
+            # Размер ДО обработки: seek(0, 2) — в конец файла, tell() —
+            # сколько байт прошли (= размер), seek(0) — назад, читать сначала.
+            file.seek(0, 2)
+            if file.tell() > MAX_AVATAR_BYTES:
+                error = ('Файл больше '
+                         f'{MAX_AVATAR_BYTES // (1024 * 1024)} МБ')
+            else:
+                file.seek(0)
+                try:
+                    img = Image.open(file)
+                    img.load()  # Image.open ленивый: грузим байты принудительно
+                except (UnidentifiedImageError, OSError):
+                    img = None
+                if img is None:
+                    error = 'Это не похоже на картинку'
+                else:
+                    # Квадратный центр-кроп: короткая сторона целиком,
+                    # лишнее срезаем симметрично (лицо обычно в центре).
+                    w, h = img.size
+                    side = min(w, h)
+                    left, top = (w - side) // 2, (h - side) // 2
+                    img = img.crop((left, top, left + side, top + side))
+                    if side > AVATAR_SIZE:
+                        # thumbnail только уменьшает — маленькие не растягиваем
+                        img.thumbnail((AVATAR_SIZE, AVATAR_SIZE))
+                    # JPEG не умеет альфу и палитры — конвертируем в RGB
+                    # (GIF/PNG часто палитровые или с прозрачностью).
+                    img = img.convert('RGB')
+
+                    name = f'{secrets.token_hex(16)}.jpg'
+                    dir_path = os.path.join(app.static_folder, 'uploads', 'avatars')
+                    os.makedirs(dir_path, exist_ok=True)
+                    img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
+
+                    # Старый файл — в мусор, чтобы uploads не пухли.
+                    if profile['avatar_path']:
+                        try:
+                            os.remove(os.path.join(app.static_folder,
+                                                   profile['avatar_path']))
+                        except OSError:
+                            pass  # файла уже нет — не страшно
+
+                    conn.execute(
+                        'UPDATE users SET avatar_path = ? WHERE id = ?',
+                        (f'uploads/avatars/{name}', profile['id'])
+                    )
+                    conn.commit()
+
+    # g.current_user закэшировался до UPDATE — рендерим из свежей строки:
+    # аватарка видна в ответе сразу, без перезагрузки.
+    profile = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    return render_template(
+        '_avatar.html',
+        av_user=profile,
+        av_size='w-20 h-20 text-2xl font-semibold border-4 border-white',
+        av_id=f'avatar-{username}',
+        error=error,
     )
 
 
@@ -332,7 +461,7 @@ def profile(username):
     viewer_id = current_user()['id'] if current_user() else 0
 
     posts = conn.execute('''
-        SELECT posts.*,
+        SELECT posts.*, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
                EXISTS (
@@ -340,6 +469,7 @@ def profile(username):
                    WHERE likes.post_id = posts.id AND likes.user_id = ?
                ) AS liked
         FROM posts
+        JOIN users ON posts.user_id = users.id
         WHERE posts.user_id = ?
         ORDER BY posts.created_at DESC, posts.id DESC
         LIMIT ? OFFSET ?

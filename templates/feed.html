@@ -38,10 +38,10 @@
         {% for post in posts %}
         <article class="bg-white rounded-xl shadow-sm p-4">
             <header class="flex items-center gap-3 mb-3">
-                <!-- Аватар — круглая плашка с первой буквой имени -->
-                <div class="w-10 h-10 rounded-full bg-[#0077FF] text-white flex items-center justify-center font-semibold text-sm">
-                    {{ post.full_name[0] }}
-                </div>
+                {# Аватар: картинка или буква-инициал (пост несёт avatar_path) #}
+                {% with av_user=post, av_size='w-10 h-10 text-sm' %}
+                {% include '_avatar.html' %}
+                {% endwith %}
                 <div>
                     <a href="{{ url_for('profile', username=post.username) }}" class="font-medium text-sm hover:text-[#0077FF]">{{ post.full_name }}</a>
                     <div class="text-xs text-gray-500">{{ post.created_at }}</div>

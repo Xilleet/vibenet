@@ -1,0 +1,31 @@
+{# Аватар пользователя: картинка из static/uploads/..., если загружена,
+   иначе — буква-инициал в синем круге (как было до аватарок).
+
+   Используется двумя способами:
+
+   1. Сервер включает его в ленту, в шапку профиля и в ветку комментариев
+      обычным {% include %}; размер круга передаётся через av_size из
+      {% with %}-блока в месте включения.
+
+   2. Роут upload_avatar() возвращает его же как HTMX-ответ: форма на
+      СВОЁМ профиле (hx-encoding="multipart/form-data") заменяет большую
+      аватарку прямо на месте через hx-target="#avatar-<username>".
+
+   Ожидает av_user (строка с full_name и avatar_path) и av_size (классы
+   круга). av_id вешается только на большом аватаре профиля — он же hx-target;
+   в ленте/комментариях id нет: один юзер встречается на странице много раз,
+   а дубли id в DOM — ошибка. #}
+<div {% if av_id %}id="{{ av_id }}"{% endif %} class="shrink-0 htmx-fade">
+    <div class="{{ av_size }} rounded-full bg-[#0077FF] text-white flex items-center justify-center font-semibold overflow-hidden">
+        {% if av_user.avatar_path %}
+        <img src="{{ url_for('static', filename=av_user.avatar_path) }}"
+             alt="Аватар {{ av_user.full_name }}"
+             class="w-full h-full object-cover">
+        {% else %}
+        {{ av_user.full_name[0] }}
+        {% endif %}
+    </div>
+    {% if error %}
+    <p class="text-xs text-red-600 mt-1">{{ error }}</p>
+    {% endif %}
+</div>

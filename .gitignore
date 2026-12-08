@@ -1,6 +1,11 @@
-venv/
+# Python
 __pycache__/
 *.pyc
+venv/
+
+# База SQLite: сиды восстанавливаются миграциями, данные — не код.
+# Если база уже закоммичена: git rm --cached vibenet.db
 vibenet.db
-.env
-.DS_Store
+
+# Пользовательские файлы: байты, а не код (см. README, «Файлы»)
+static/uploads/
