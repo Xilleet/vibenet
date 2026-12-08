@@ -44,12 +44,13 @@ python app.py
 
 ```
 vibenet/
-├── app.py                    # Flask-приложение, маршруты, авторизация
-├── db.py                     # Только get_db() и путь к файлу БД
+├── app.py                    # Flask-приложение, маршруты, авторизация, CSRF, пагинация
+├── db.py                     # get_db() на запрос (кэш в flask.g) + connect_db() для скриптов
 ├── migrate.py                # Ранер миграций
 ├── migrations/
 │   ├── 001_initial.py        # Создание users + posts, сиды
-│   └── 002_add_password_hash.py  # Колонка password_hash + пароли сидов
+│   ├── 002_add_password_hash.py  # Колонка password_hash + пароли сидов
+│   └── 003_add_indexes.py    # Индексы для ленты и стены (created_at, user_id)
 ├── templates/
 │   ├── base.html             # Общий каркас, условная шапка
 │   ├── feed.html             # Лента + форма поста
@@ -82,7 +83,7 @@ vibenet/
 3. Перезапусти `python app.py` — ранер сам применит новую миграцию.
 
 ```python
-# Пример: migrations/003_add_likes.py
+# Пример: migrations/004_add_likes.py
 def up(conn):
     conn.execute('''
         CREATE TABLE IF NOT EXISTS likes (
@@ -107,9 +108,9 @@ python migrate.py
 
 | Метод | URL | Что делает |
 | --- | --- | --- |
-| GET | `/` | Лента всех постов |
+| GET | `/` | Лента всех постов, постранично (`/?page=N`, по 10 постов) |
 | POST | `/post` | Создать пост (только залогиненный) |
-| GET | `/profile/<username>` | Страница пользователя |
+| GET | `/profile/<username>` | Страница пользователя, стена постранично |
 | GET | `/login` | Форма входа |
 | POST | `/login` | Логин по username + паролю |
 | GET | `/register` | Форма регистрации |
@@ -123,21 +124,28 @@ python migrate.py
 - **`@app.context_processor`** делает `current_user` доступным во всех шаблонах.
 - **Защита `/post`** — анонимов редиректит на `/login`.
 
+## Соединение с БД и CSRF
+
+- **Один запрос — одно соединение.** `get_db()` кэширует соединение в `flask.g` и закрывает его в `teardown_appcontext`. В роутах не осталось ни одного `conn.close()` — закрыть/забыть невозможно.
+- **Кэш текущего пользователя** — `current_user()` тоже кэшируется в `flask.g`: за весь запрос один SELECT по пользователю, сколько бы раз его ни дёргали роут и шаблоны.
+- **CSRF-защита** — каждый POST обязан нести скрытый токен из сессии (`secrets.token_hex`); `@app.before_request` сравнивает его через `secrets.compare_digest` и отбивает запросы без токена кодом 400. Злоумышленник с чужого сайта не может прочитать токен из cookie жертвы (same-origin), так что подделать форму не может.
+- **Пагинация** — лента и стена отдают по 10 постов через `LIMIT ? OFFSET ?`, внизу — переключатель страниц. Индексы из миграции 003 позволяют SQLite не сканировать всю таблицу.
+
 ## Важно про SECRET_KEY
 
-В коде стоит dev-значение. Перед деплоем сгенерируй случайное:
+Код сначала читает переменную окружения `SECRET_KEY`, и только если её нет — откатывается к dev-значению из `app.py`. Для прода сгенерируй случайное:
 
 ```
-python -c "import secrets; print(secrets.token_hex(32))"
+export SECRET_KEY="$(python -c "import secrets; print(secrets.token_hex(32))")"
 ```
 
 ## Что добавить дальше
 
-1. **Лайки** (миграция `003_add_likes`, кнопка через HTMX)
-2. **Комментарии** (миграция `004_add_comments`)
+1. **Лайки** (миграция `004_add_likes`, кнопка через HTMX)
+2. **Комментарии** (миграция `005_add_comments`)
 3. **Загрузка аватарок** (`request.files` → `static/uploads/`)
 4. **Редактирование профиля**
-5. **Друзья** (миграция `005_add_friendships`)
+5. **Друзья** (миграция `006_add_friendships`)
 6. **Мессенджер** (Flask-SocketIO для WebSocket)
 
 ## Правило вайбкодинга

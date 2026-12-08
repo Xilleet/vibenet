@@ -2,9 +2,9 @@
 VibeNet — мини-соцсеть на Flask.
 
 Маршруты:
-  GET  /                      — лента всех постов
+  GET  /                      — лента всех постов (постранично: /?page=N)
   POST /post                  — создать пост (только залогиненный)
-  GET  /profile/<username>    — страница пользователя и его стена
+  GET  /profile/<username>   — страница пользователя, стена (постранично)
 
   GET  /register              — форма регистрации
   POST /register              — создать нового пользователя
@@ -13,19 +13,29 @@ VibeNet — мини-соцсеть на Flask.
   POST /logout                — выйти
 """
 
+import os
+import secrets
 from datetime import datetime
 
-from flask import Flask, abort, redirect, render_template, request, session, url_for
+from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from db import get_db
+from db import close_db, get_db
 from migrate import run as run_migrations
 
 app = Flask(__name__)
-# SECRET_KEY нужен для подписи сессионных cookies. В пет-проекте можно
-# оставить строку ниже, но в реальном проде — сгенерируй случайную
-# (например: python -c "import secrets; print(secrets.token_hex(32))")
-app.secret_key = 'vibenet-dev-secret-change-this-in-production'
+
+# SECRET_KEY подписывает сессионные cookies (в т.ч. CSRF-токен внутри сессии).
+# Сначала читаем переменную окружения SECRET_KEY, иначе — dev-значение.
+# Для прода: python -c "import secrets; print(secrets.token_hex(32))"
+app.secret_key = os.environ.get('SECRET_KEY', 'vibenet-dev-secret-change-this-in-production')
+
+# Один запрос — одно соединение с БД: get_db() кэширует его в flask.g,
+# а в конце запроса Flask сам вызывает close_db() (даже при исключении).
+app.teardown_appcontext(close_db)
+
+# Постов на страницу в ленте и на стене профиля.
+POSTS_PER_PAGE = 10
 
 
 # ---------------------------------------------------------------------------
@@ -35,25 +45,59 @@ app.secret_key = 'vibenet-dev-secret-change-this-in-production'
 def current_user():
     """Возвращает текущего пользователя (dict-like Row) или None.
 
-    Достаёт user_id из сессионной cookie, лезет в базу за пользователем.
-    Если пользователь не залогинен — вернёт None."""
+    Результат кэшируется в flask.g: сколько бы раз за запрос его ни
+    вызвали (в маршруте и в context_processor) — в базу уйдёт один SELECT."""
+    if 'current_user' in g:
+        return g.current_user
+
+    user = None
     user_id = session.get('user_id')
-    if not user_id:
-        return None
-    conn = get_db()
-    user = conn.execute(
-        'SELECT * FROM users WHERE id = ?', (user_id,)
-    ).fetchone()
-    conn.close()
+    if user_id:
+        user = get_db().execute(
+            'SELECT * FROM users WHERE id = ?', (user_id,)
+        ).fetchone()
+    g.current_user = user
     return user
 
 
 @app.context_processor
 def inject_current_user():
-    """Делает current_user() доступным во ВСЕХ шаблонах автоматически.
-    Теперь в Jinja можно писать {% if current_user %} без явной передачи
-    из каждого маршрута."""
+    """Делает current_user() доступным во ВСЕХ шаблонах автоматически."""
     return {'current_user': current_user()}
+
+
+@app.context_processor
+def inject_csrf():
+    """Делает csrf_token() доступным во всех шаблонах — для скрытого поля
+    в POST-формах: <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">.
+    Сам токен генерируется в before_request (см. csrf_protect)."""
+    return {'csrf_token': lambda: session.get('csrf_token', '')}
+
+
+# ---------------------------------------------------------------------------
+# CSRF-защита
+# ---------------------------------------------------------------------------
+
+@app.before_request
+def csrf_protect():
+    """Защита от Cross-Site Request Forgery (синхронизатор-токен):
+
+      1. При любом заходе генерируем случайный токен и кладём в сессию
+         (cookie подписана SECRET_KEY — подделать токен нельзя).
+      2. Каждая POST-форма несёт этот токен в скрытом поле.
+      3. Любой POST без совпадающего токена отбивается кодом 400.
+
+    Чужой сайт не может прочитать токен из cookie жертвы (same-origin),
+    поэтому собрать валидную форму от чужого имени не может.
+    compare_digest сравнивает за постоянное время — защита от timing-атак."""
+    if 'csrf_token' not in session:
+        session['csrf_token'] = secrets.token_hex(32)
+
+    if request.method == 'POST':
+        sent = request.form.get('csrf_token', '')
+        stored = session.get('csrf_token', '')
+        if not stored or not secrets.compare_digest(stored, sent):
+            abort(400, description='CSRF: неверный или отсутствующий токен')
 
 
 # ---------------------------------------------------------------------------
@@ -62,16 +106,29 @@ def inject_current_user():
 
 @app.route('/')
 def feed():
-    """Лента всех постов от новых к старым."""
+    """Лента всех постов от новых к старым, постранично (?page=N)."""
+    page = request.args.get('page', 1, type=int) or 1
+    page = max(page, 1)
+
     conn = get_db()
+    total = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
+    total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
+    page = min(page, total_pages)  # ?page=999 прижмётся к последней странице
+    offset = (page - 1) * POSTS_PER_PAGE
+
+    # id DESC — тай-брейк: у постов, созданных в одну секунду, порядок
+    # по одной created_at был бы нестабильным и мог «плавать» между запросами.
     posts = conn.execute('''
         SELECT posts.*, users.username, users.full_name
         FROM posts
         JOIN users ON posts.user_id = users.id
-        ORDER BY posts.created_at DESC
-    ''').fetchall()
-    conn.close()
-    return render_template('feed.html', posts=posts)
+        ORDER BY posts.created_at DESC, posts.id DESC
+        LIMIT ? OFFSET ?
+    ''', (POSTS_PER_PAGE, offset)).fetchall()
+
+    return render_template(
+        'feed.html', posts=posts, page=page, total_pages=total_pages
+    )
 
 
 @app.route('/post', methods=['POST'])
@@ -91,27 +148,38 @@ def create_post():
             (user['id'], content, datetime.now().isoformat(timespec='seconds'))
         )
         conn.commit()
-        conn.close()
     return redirect(url_for('feed'))
 
 
 @app.route('/profile/<username>')
 def profile(username):
-    """Страница пользователя и его посты."""
+    """Страница пользователя и его стена (постранично)."""
+    page = request.args.get('page', 1, type=int) or 1
+    page = max(page, 1)
+
     conn = get_db()
     user = conn.execute(
         'SELECT * FROM users WHERE username = ?', (username,)
     ).fetchone()
     if not user:
-        conn.close()
         abort(404)
 
+    total = conn.execute(
+        'SELECT COUNT(*) FROM posts WHERE user_id = ?', (user['id'],)
+    ).fetchone()[0]
+    total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
+    page = min(page, total_pages)
+
     posts = conn.execute(
-        'SELECT * FROM posts WHERE user_id = ? ORDER BY created_at DESC',
-        (user['id'],)
+        'SELECT * FROM posts WHERE user_id = ? '
+        'ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+        (user['id'], POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)
     ).fetchall()
-    conn.close()
-    return render_template('profile.html', user=user, posts=posts)
+
+    return render_template(
+        'profile.html', user=user, posts=posts,
+        page=page, total_pages=total_pages
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +209,6 @@ def register():
             'SELECT id FROM users WHERE username = ?', (username,)
         ).fetchone()
         if existing:
-            conn.close()
             return render_template(
                 'register.html', error='Этот никнейм уже занят'
             )
@@ -162,7 +229,6 @@ def register():
         user = conn.execute(
             'SELECT * FROM users WHERE username = ?', (username,)
         ).fetchone()
-        conn.close()
 
         session['user_id'] = user['id']
         return redirect(url_for('feed'))
@@ -177,11 +243,9 @@ def login():
         username = request.form.get('username', '').strip().lower()
         password = request.form.get('password', '')
 
-        conn = get_db()
-        user = conn.execute(
+        user = get_db().execute(
             'SELECT * FROM users WHERE username = ?', (username,)
         ).fetchone()
-        conn.close()
 
         # check_password_hash вернёт True только если хеш совпадает.
         # Если пользователя нет или password_hash NULL — тоже отказ.

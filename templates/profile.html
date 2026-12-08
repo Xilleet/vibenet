@@ -34,6 +34,25 @@
             <p class="text-sm text-gray-500 text-center py-4">На стене пока пусто.</p>
             {% endfor %}
         </div>
+
+        <!-- Пагинация стены: /profile/<username>?page=N -->
+        {% if total_pages > 1 %}
+        <div class="flex items-center justify-between mt-3 pt-3 border-t border-gray-100 text-sm">
+            {% if page > 1 %}
+            <a href="{{ url_for('profile', username=user.username, page=page-1) }}" class="text-[#0077FF] hover:underline">&larr; Новее</a>
+            {% else %}
+            <span class="text-gray-300">&larr; Новее</span>
+            {% endif %}
+
+            <span class="text-gray-500">Страница {{ page }} из {{ total_pages }}</span>
+
+            {% if page < total_pages %}
+            <a href="{{ url_for('profile', username=user.username, page=page+1) }}" class="text-[#0077FF] hover:underline">Старее &rarr;</a>
+            {% else %}
+            <span class="text-gray-300">Старее &rarr;</span>
+            {% endif %}
+        </div>
+        {% endif %}
     </section>
 </div>
 {% endblock %}

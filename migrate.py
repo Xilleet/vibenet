@@ -19,7 +19,7 @@ import importlib.util
 import os
 from datetime import datetime
 
-from db import get_db
+from db import connect_db
 
 MIGRATIONS_DIR = os.path.join(os.path.dirname(__file__), 'migrations')
 
@@ -68,7 +68,7 @@ def _load_migration_module(name):
 
 def run():
     """Применяет все pending-миграции по порядку."""
-    conn = get_db()
+    conn = connect_db()
     _ensure_migrations_table(conn)
     applied = _applied_migrations(conn)
 

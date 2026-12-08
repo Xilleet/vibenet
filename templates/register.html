@@ -15,6 +15,7 @@
         {% endif %}
 
         <form action="{{ url_for('register') }}" method="post" class="space-y-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div>
                 <label class="block text-sm font-medium mb-1">Никнейм</label>
                 <input type="text" name="username" required autofocus
