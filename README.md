@@ -1,7 +1,7 @@
 # VibeNet — мини-соцсеть на Flask
 
 Стартовый проект для вайбкодинга аналога ВКонтакте на Python.
-Рабочее ядро: лента постов + страница пользователя + стена + авторизация.
+Рабочее ядро: лента постов + страница пользователя + стена + авторизация + лайки (HTMX).
 
 ## Запуск (5 минут)
 
@@ -26,6 +26,10 @@ python app.py
 [migrate] 001_initial применена
 [migrate] применяю 002_add_password_hash...
 [migrate] 002_add_password_hash применена
+[migrate] применяю 003_add_indexes...
+[migrate] 003_add_indexes применена
+[migrate] применяю 004_add_likes...
+[migrate] 004_add_likes применена
 ```
 
 3. Открой в браузере http://localhost:5000
@@ -44,17 +48,19 @@ python app.py
 
 ```
 vibenet/
-├── app.py                    # Flask-приложение, маршруты, авторизация, CSRF, пагинация
+├── app.py                    # Flask-приложение, маршруты, авторизация, CSRF, пагинация, лайки
 ├── db.py                     # get_db() на запрос (кэш в flask.g) + connect_db() для скриптов
 ├── migrate.py                # Ранер миграций
 ├── migrations/
 │   ├── 001_initial.py        # Создание users + posts, сиды
 │   ├── 002_add_password_hash.py  # Колонка password_hash + пароли сидов
-│   └── 003_add_indexes.py    # Индексы для ленты и стены (created_at, user_id)
+│   ├── 003_add_indexes.py    # Индексы для ленты и стены (created_at, user_id)
+│   └── 004_add_likes.py      # Таблица likes: UNIQUE(user_id, post_id)
 ├── templates/
-│   ├── base.html             # Общий каркас, условная шапка
+│   ├── base.html             # Общий каркас, условная шапка, скрипты Tailwind + HTMX
 │   ├── feed.html             # Лента + форма поста
 │   ├── profile.html          # Страница пользователя
+│   ├── _like_button.html     # Кнопка лайка (partial: рендер + HTMX-ответ)
 │   ├── login.html
 │   └── register.html
 ├── static/
@@ -78,20 +84,20 @@ vibenet/
 
 **Добавить новую миграцию:**
 
-1. Создай файл `migrations/003_<короткое_описание>.py`.
+1. Создай файл `migrations/005_<короткое_описание>.py`.
 2. В нём — функция `def up(conn):` с SQL-командами через `conn.execute(...)`.
 3. Перезапусти `python app.py` — ранер сам применит новую миграцию.
 
 ```python
-# Пример: migrations/004_add_likes.py
+# Пример: migrations/005_add_comments.py
 def up(conn):
     conn.execute('''
-        CREATE TABLE IF NOT EXISTS likes (
+        CREATE TABLE IF NOT EXISTS comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             post_id INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            UNIQUE(user_id, post_id)
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
         )
     ''')
 ```
@@ -110,6 +116,7 @@ python migrate.py
 | --- | --- | --- |
 | GET | `/` | Лента всех постов, постранично (`/?page=N`, по 10 постов) |
 | POST | `/post` | Создать пост (только залогиненный) |
+| POST | `/post/<id>/like` | Поставить/снять лайк (HTMX: ответ — фрагмент кнопки) |
 | GET | `/profile/<username>` | Страница пользователя, стена постранично |
 | GET | `/login` | Форма входа |
 | POST | `/login` | Логин по username + паролю |
@@ -131,6 +138,16 @@ python migrate.py
 - **CSRF-защита** — каждый POST обязан нести скрытый токен из сессии (`secrets.token_hex`); `@app.before_request` сравнивает его через `secrets.compare_digest` и отбивает запросы без токена кодом 400. Злоумышленник с чужого сайта не может прочитать токен из cookie жертвы (same-origin), так что подделать форму не может.
 - **Пагинация** — лента и стена отдают по 10 постов через `LIMIT ? OFFSET ?`, внизу — переключатель страниц. Индексы из миграции 003 позволяют SQLite не сканировать всю таблицу.
 
+## Лайки и HTMX
+
+- **Таблица likes** (миграция 004) — связь многие-ко-многим users ↔ posts; `UNIQUE(user_id, post_id)` не даёт лайкнуть один пост дважды даже при ошибке в коде.
+- **HTMX подключён CDN-скриптом** в base.html — своего JavaScript в проекте нет вообще.
+- **Кнопка лайка** — partial `_like_button.html`. Залогиненному это `<button hx-post="...">`: HTMX отправляет POST на `/post/<id>/like`, а `hx-target="#like-<id>"` + `hx-swap="outerHTML"` заменяют кнопку на фрагмент, который вернул роут. Счётчик обновляется без перезагрузки страницы.
+- **CSRF не сломался** — `hx-vals` кладёт токен сессии прямо в тело POST-запроса, так что общий before_request-фильтр его видит.
+- **Роут — переключатель**: `toggle_like()` ставит лайк, если его нет, и снимает, если есть.
+- **Анониму** вместо кнопки показывается ссылка на `/login`.
+- **Счётчики в запросах** — лента и стена тянут `like_count` и `liked` коррелированными подзапросами в том же SELECT, отдельных запросов на пост нет.
+
 ## Важно про SECRET_KEY
 
 Код сначала читает переменную окружения `SECRET_KEY`, и только если её нет — откатывается к dev-значению из `app.py`. Для прода сгенерируй случайное:
@@ -141,12 +158,11 @@ export SECRET_KEY="$(python -c "import secrets; print(secrets.token_hex(32))")"
 
 ## Что добавить дальше
 
-1. **Лайки** (миграция `004_add_likes`, кнопка через HTMX)
-2. **Комментарии** (миграция `005_add_comments`)
-3. **Загрузка аватарок** (`request.files` → `static/uploads/`)
-4. **Редактирование профиля**
-5. **Друзья** (миграция `006_add_friendships`)
-6. **Мессенджер** (Flask-SocketIO для WebSocket)
+1. **Комментарии** (миграция `005_add_comments`)
+2. **Загрузка аватарок** (`request.files` → `static/uploads/`)
+3. **Редактирование профиля**
+4. **Друзья** (миграция `006_add_friendships`)
+5. **Мессенджер** (Flask-SocketIO для WebSocket)
 
 ## Правило вайбкодинга
 

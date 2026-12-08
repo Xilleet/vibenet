@@ -49,6 +49,10 @@
             </header>
             <!-- whitespace-pre-wrap сохраняет переносы строк из поста -->
             <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content }}</p>
+            <!-- Лайк: HTMX-кнопка для залогиненных, ссылка на вход для анонимов -->
+            <footer class="mt-3 pt-3 border-t border-gray-100">
+                {% include '_like_button.html' %}
+            </footer>
         </article>
         {% else %}
         <p class="text-center text-gray-500 py-8">Пока нет ни одного поста.</p>

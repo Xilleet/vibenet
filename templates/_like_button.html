@@ -1,0 +1,32 @@
+{# Кнопка лайка. Используется двумя способами:
+
+   1. Сервер включает её в ленту и на стену при сборке страницы —
+      обычным {% include %} из feed.html / profile.html.
+
+   2. Роут toggle_like() возвращает её же как ответ на HTMX-запрос:
+      hx-post бьёт в /post/<id>/like, а hx-target="#like-<id>" +
+      hx-swap="outerHTML" заменяют старую кнопку на свежую —
+      без перезагрузки страницы.
+
+   Ожидает в контексте post с полями id, like_count, liked. #}
+<div id="like-{{ post.id }}" class="mt-2 flex items-center">
+    {% if current_user %}
+    {# Залогиненному — HTMX-кнопка. hx-vals кладёт CSRF-токен прямо
+       в тело POST-запроса, поэтому общий before_request-фильтр его видит. #}
+    <button type="button"
+            hx-post="{{ url_for('toggle_like', post_id=post.id) }}"
+            hx-target="#like-{{ post.id }}"
+            hx-swap="outerHTML"
+            hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+            class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition
+                   {% if post.liked %}border-[#0077FF]/40 bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}border-gray-200 text-gray-500 hover:border-gray-300{% endif %}">
+        ♥ {{ 'Нравится' if post.liked else 'Мне нравится' }}{% if post.like_count %} · {{ post.like_count }}{% endif %}
+    </button>
+    {% else %}
+    {# Анониму кнопка не нужна — ведём на вход. #}
+    <a href="{{ url_for('login') }}" title="Войдите, чтобы ставить лайки"
+       class="inline-flex items-center gap-1.5 rounded-full border border-gray-200 px-3 py-1.5 text-xs text-gray-500 hover:border-gray-300">
+        ♥ Нравится{% if post.like_count %} · {{ post.like_count }}{% endif %}
+    </a>
+    {% endif %}
+</div>

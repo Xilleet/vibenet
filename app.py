@@ -4,6 +4,7 @@ VibeNet — мини-соцсеть на Flask.
 Маршруты:
   GET  /                      — лента всех постов (постранично: /?page=N)
   POST /post                  — создать пост (только залогиненный)
+  POST /post/<id>/like        — поставить/снять лайк (HTMX, ответ — фрагмент)
   GET  /profile/<username>   — страница пользователя, стена (постранично)
 
   GET  /register              — форма регистрации
@@ -118,13 +119,25 @@ def feed():
 
     # id DESC — тай-брейк: у постов, созданных в одну секунду, порядок
     # по одной created_at был бы нестабильным и мог «плавать» между запросами.
+    #
+    # like_count и liked — коррелированные подзапросы: для каждой строки поста
+    # SQLite считает лайки и проверяет, лайкнул ли пост текущий читатель.
+    # Для анонима подставляем viewer_id = 0 — пользователей с id 0 нет,
+    # EXISTS всегда даёт 0.
+    viewer_id = current_user()['id'] if current_user() else 0
+
     posts = conn.execute('''
-        SELECT posts.*, users.username, users.full_name
+        SELECT posts.*, users.username, users.full_name,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE likes.post_id = posts.id AND likes.user_id = ?
+               ) AS liked
         FROM posts
         JOIN users ON posts.user_id = users.id
         ORDER BY posts.created_at DESC, posts.id DESC
         LIMIT ? OFFSET ?
-    ''', (POSTS_PER_PAGE, offset)).fetchall()
+    ''', (viewer_id, POSTS_PER_PAGE, offset)).fetchall()
 
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages
@@ -151,6 +164,63 @@ def create_post():
     return redirect(url_for('feed'))
 
 
+# ---------------------------------------------------------------------------
+# Лайки
+# ---------------------------------------------------------------------------
+
+@app.route('/post/<int:post_id>/like', methods=['POST'])
+def toggle_like(post_id):
+    """Переключатель лайка: был — снимает, не было — ставит.
+
+    Вызывается HTMX-кнопкой из _like_button.html: hx-post бьёт сюда,
+    hx-target="#like-<id>" + hx-swap="outerHTML" заменяют кнопку на
+    свежий фрагмент — страница не перезагружается. Ответ — тот же partial
+    с обновлёнными like_count и liked."""
+    user = current_user()
+    if not user:
+        # Анониму кнопка в шаблоне не показывается (ссылка на /login),
+        # но и прямой запрос не должен падать:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+
+    already_liked = conn.execute(
+        'SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?',
+        (post_id, user['id'])
+    ).fetchone()
+
+    if already_liked:
+        conn.execute(
+            'DELETE FROM likes WHERE post_id = ? AND user_id = ?',
+            (post_id, user['id'])
+        )
+    else:
+        conn.execute(
+            'INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)',
+            (user['id'], post_id,
+             datetime.now().isoformat(timespec='seconds'))
+        )
+    conn.commit()
+
+    # Свежее состояние для фрагмента — одним запросом.
+    row = conn.execute('''
+        SELECT posts.id,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE likes.post_id = posts.id AND likes.user_id = ?
+               ) AS liked
+        FROM posts WHERE posts.id = ?
+    ''', (user['id'], post_id)).fetchone()
+
+    return render_template('_like_button.html', post=row)
+
+
 @app.route('/profile/<username>')
 def profile(username):
     """Страница пользователя и его стена (постранично)."""
@@ -170,11 +240,21 @@ def profile(username):
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
 
-    posts = conn.execute(
-        'SELECT * FROM posts WHERE user_id = ? '
-        'ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
-        (user['id'], POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)
-    ).fetchall()
+    # как в ленте: like_count и liked для каждого поста стены
+    viewer_id = current_user()['id'] if current_user() else 0
+
+    posts = conn.execute('''
+        SELECT posts.*,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE likes.post_id = posts.id AND likes.user_id = ?
+               ) AS liked
+        FROM posts
+        WHERE posts.user_id = ?
+        ORDER BY posts.created_at DESC, posts.id DESC
+        LIMIT ? OFFSET ?
+    ''', (viewer_id, user['id'], POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
 
     return render_template(
         'profile.html', user=user, posts=posts,

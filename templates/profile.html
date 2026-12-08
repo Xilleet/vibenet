@@ -29,6 +29,7 @@
             <article class="border-b border-gray-100 pb-3 last:border-0">
                 <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content }}</p>
                 <div class="text-xs text-gray-400 mt-1">{{ post.created_at }}</div>
+                {% include '_like_button.html' %}
             </article>
             {% else %}
             <p class="text-sm text-gray-500 text-center py-4">На стене пока пусто.</p>

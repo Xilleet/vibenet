@@ -6,6 +6,9 @@
     <title>{% block title %}VibeNet{% endblock %}</title>
     <!-- Tailwind через CDN — никаких npm, стили работают сразу -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <!-- HTMX через CDN — лайки (и будущие фичи) без перезагрузки страницы.
+         Своего JavaScript в проекте нет вообще. -->
+    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
     <style>
         body { background-color: #EDEEF0; }
     </style>
