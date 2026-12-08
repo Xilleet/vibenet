@@ -5,6 +5,8 @@ VibeNet — мини-соцсеть на Flask.
   GET  /                      — лента всех постов (постранично: /?page=N)
   POST /post                  — создать пост (только залогиненный)
   POST /post/<id>/like        — поставить/снять лайк (HTMX, ответ — фрагмент)
+  GET  /post/<id>/comments    — комментарии поста (HTMX, ленивая загрузка)
+  POST /post/<id>/comments    — добавить комментарий (HTMX, ответ — фрагмент)
   GET  /profile/<username>   — страница пользователя, стена (постранично)
 
   GET  /register              — форма регистрации
@@ -37,6 +39,11 @@ app.teardown_appcontext(close_db)
 
 # Постов на страницу в ленте и на стене профиля.
 POSTS_PER_PAGE = 10
+
+# Максимум символов в комментарии. Дублируется в maxlength textarea —
+# честному пользователю хватит атрибута, а сервер проверяет ещё раз:
+# атрибуты подделываются запросом на раз.
+COMMENTS_MAX_LEN = 2000
 
 
 # ---------------------------------------------------------------------------
@@ -120,8 +127,9 @@ def feed():
     # id DESC — тай-брейк: у постов, созданных в одну секунду, порядок
     # по одной created_at был бы нестабильным и мог «плавать» между запросами.
     #
-    # like_count и liked — коррелированные подзапросы: для каждой строки поста
-    # SQLite считает лайки и проверяет, лайкнул ли пост текущий читатель.
+    # like_count / liked / comment_count — коррелированные подзапросы: для
+    # каждой строки поста SQLite считает лайки, проверяет, лайкнул ли пост
+    # текущий читатель, и считает комментарии. Отдельных запросов на пост нет.
     # Для анонима подставляем viewer_id = 0 — пользователей с id 0 нет,
     # EXISTS всегда даёт 0.
     viewer_id = current_user()['id'] if current_user() else 0
@@ -129,6 +137,7 @@ def feed():
     posts = conn.execute('''
         SELECT posts.*, users.username, users.full_name,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
                EXISTS (
                    SELECT 1 FROM likes
                    WHERE likes.post_id = posts.id AND likes.user_id = ?
@@ -221,6 +230,66 @@ def toggle_like(post_id):
     return render_template('_like_button.html', post=row)
 
 
+# ---------------------------------------------------------------------------
+# Комментарии
+# ---------------------------------------------------------------------------
+
+@app.route('/post/<int:post_id>/comments', methods=['GET', 'POST'])
+def post_comments(post_id):
+    """Комментарии поста: GET отдаёт список, POST добавляет новый.
+
+    Один маршрут на оба действия, и оба возвращают ОДИН И ТОТ ЖЕ partial
+    _post_comments.html — «список + форма». Отсюда простота на клиенте:
+
+      * кнопка «Комментарии» в ленте (hx-get) заливает partial в
+        #comments-<id> — ленивая загрузка: без клика комментарии не тянутся;
+      * форма внутри partial (hx-post) бьёт сюда же — после вставки
+        контейнер получает свежий список, а поле ввода в нём уже пустое;
+      * «Свернуть» (hx-swap="delete") просто удаляет контейнер из DOM.
+
+    Комментарии идут от старых к новым (ASC), как в ВК: читать ветку
+    сверху вниз естественно."""
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+
+    error = None
+    if request.method == 'POST':
+        user = current_user()
+        if not user:
+            # Анониму форма не показывается (ссылка на /login),
+            # но и прямой запрос не должен падать:
+            return redirect(url_for('login'))
+
+        content = request.form.get('content', '').strip()
+        if len(content) > COMMENTS_MAX_LEN:
+            error = f'Комментарий слишком длинный (максимум {COMMENTS_MAX_LEN} символов)'
+        elif content:
+            conn.execute(
+                'INSERT INTO comments (user_id, post_id, content, created_at) '
+                'VALUES (?, ?, ?, ?)',
+                (user['id'], post_id, content,
+                 datetime.now().isoformat(timespec='seconds'))
+            )
+            conn.commit()
+        # пустой content молча пропускается — как и в create_post
+
+    comments = conn.execute('''
+        SELECT comments.*, users.username, users.full_name
+        FROM comments
+        JOIN users ON comments.user_id = users.id
+        WHERE comments.post_id = ?
+        ORDER BY comments.created_at ASC, comments.id ASC
+    ''', (post_id,)).fetchall()
+
+    return render_template(
+        '_post_comments.html', post_id=post_id, comments=comments, error=error
+    )
+
+
 @app.route('/profile/<username>')
 def profile(username):
     """Страница пользователя и его стена (постранично)."""
@@ -240,12 +309,13 @@ def profile(username):
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
 
-    # как в ленте: like_count и liked для каждого поста стены
+    # как в ленте: like_count, liked и comment_count для каждого поста стены
     viewer_id = current_user()['id'] if current_user() else 0
 
     posts = conn.execute('''
         SELECT posts.*,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
                EXISTS (
                    SELECT 1 FROM likes
                    WHERE likes.post_id = posts.id AND likes.user_id = ?

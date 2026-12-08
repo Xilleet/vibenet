@@ -1,7 +1,7 @@
 # VibeNet — мини-соцсеть на Flask
 
 Стартовый проект для вайбкодинга аналога ВКонтакте на Python.
-Рабочее ядро: лента постов + страница пользователя + стена + авторизация + лайки (HTMX).
+Рабочее ядро: лента постов + страница пользователя + стена + авторизация + лайки и комментарии (HTMX).
 
 ## Запуск (5 минут)
 
@@ -30,6 +30,8 @@ python app.py
 [migrate] 003_add_indexes применена
 [migrate] применяю 004_add_likes...
 [migrate] 004_add_likes применена
+[migrate] применяю 005_add_comments...
+[migrate] 005_add_comments применена
 ```
 
 3. Открой в браузере http://localhost:5000
@@ -48,19 +50,21 @@ python app.py
 
 ```
 vibenet/
-├── app.py                    # Flask-приложение, маршруты, авторизация, CSRF, пагинация, лайки
+├── app.py                    # Flask-приложение: маршруты, авторизация, CSRF, пагинация, лайки, комментарии
 ├── db.py                     # get_db() на запрос (кэш в flask.g) + connect_db() для скриптов
 ├── migrate.py                # Ранер миграций
 ├── migrations/
 │   ├── 001_initial.py        # Создание users + posts, сиды
 │   ├── 002_add_password_hash.py  # Колонка password_hash + пароли сидов
 │   ├── 003_add_indexes.py    # Индексы для ленты и стены (created_at, user_id)
-│   └── 004_add_likes.py      # Таблица likes: UNIQUE(user_id, post_id)
+│   ├── 004_add_likes.py      # Таблица likes: UNIQUE(user_id, post_id)
+│   └── 005_add_comments.py   # Таблица comments + индекс (post_id, created_at, id)
 ├── templates/
 │   ├── base.html             # Общий каркас, условная шапка, скрипты Tailwind + HTMX
 │   ├── feed.html             # Лента + форма поста
 │   ├── profile.html          # Страница пользователя
 │   ├── _like_button.html     # Кнопка лайка (partial: рендер + HTMX-ответ)
+│   ├── _post_comments.html  # Ветка комментариев (partial: ленивая загрузка + добавление)
 │   ├── login.html
 │   └── register.html
 ├── static/
@@ -84,19 +88,19 @@ vibenet/
 
 **Добавить новую миграцию:**
 
-1. Создай файл `migrations/005_<короткое_описание>.py`.
+1. Создай файл `migrations/006_<короткое_описание>.py`.
 2. В нём — функция `def up(conn):` с SQL-командами через `conn.execute(...)`.
 3. Перезапусти `python app.py` — ранер сам применит новую миграцию.
 
 ```python
-# Пример: migrations/005_add_comments.py
+# Пример: migrations/006_add_friendships.py
 def up(conn):
     conn.execute('''
-        CREATE TABLE IF NOT EXISTS comments (
+        CREATE TABLE IF NOT EXISTS friendships (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            post_id INTEGER NOT NULL,
-            content TEXT NOT NULL,
+            requester_id INTEGER NOT NULL,
+            addressee_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT NOT NULL
         )
     ''')
@@ -117,6 +121,8 @@ python migrate.py
 | GET | `/` | Лента всех постов, постранично (`/?page=N`, по 10 постов) |
 | POST | `/post` | Создать пост (только залогиненный) |
 | POST | `/post/<id>/like` | Поставить/снять лайк (HTMX: ответ — фрагмент кнопки) |
+| GET | `/post/<id>/comments` | Ветка комментариев (HTMX: ответ — фрагмент ветки) |
+| POST | `/post/<id>/comments` | Добавить комментарий (HTMX: ответ — свежая ветка) |
 | GET | `/profile/<username>` | Страница пользователя, стена постранично |
 | GET | `/login` | Форма входа |
 | POST | `/login` | Логин по username + паролю |
@@ -148,6 +154,16 @@ python migrate.py
 - **Анониму** вместо кнопки показывается ссылка на `/login`.
 - **Счётчики в запросах** — лента и стена тянут `like_count` и `liked` коррелированными подзапросами в том же SELECT, отдельных запросов на пост нет.
 
+## Комментарии: HTMX-паттерн «ленивая загрузка»
+
+- **Таблица comments** (миграция 005) — один-ко-многим posts → comments; внешние ключи + индекс `(post_id, created_at, id)` отдают ветку поста готовым порядком из индекса, без сортировки.
+- **Комментарии не грузятся вместе с лентой.** У каждого поста кнопка «Комментарии · N» и пустой контейнер `#comments-<id>`; по клику `hx-get` + `hx-swap="innerHTML"` заливает в него partial `_post_comments.html`. Лента остаётся лёгкой, сколько бы комментариев ни накопилось.
+- **Один маршрут на два действия**: `GET /post/<id>/comments` отдаёт ветку, `POST` туда же — добавляет комментарий. Оба возвращают один и тот же partial, поэтому после отправки формы `hx-post` заменяет контейнер на свежую ветку: новый комментарий сразу виден, поле ввода чистое — это новый HTML, а не магия.
+- **Скрытие ветки** — кнопка «свернуть» с `hx-swap="delete"`: HTMX просто удаляет контейнер из DOM, ответ сервера игнорируется.
+- **Лимит длины 2000 символов** проверяется дважды: `maxlength` в textarea (для людей) и `COMMENTS_MAX_LEN` в роуте (для запросов, которые атрибуты подделывают).
+- **CSRF** — форма комментариев настоящая, поэтому токен уходит обычным скрытым полем, никаких `hx-vals` тут не нужно.
+- **Порядок от старых к новым** (ASC) — читать ветку сверху вниз, как в ВК. Пагинации комментариев пока нет — честная задача на будущее.
+
 ## Важно про SECRET_KEY
 
 Код сначала читает переменную окружения `SECRET_KEY`, и только если её нет — откатывается к dev-значению из `app.py`. Для прода сгенерируй случайное:
@@ -158,11 +174,11 @@ export SECRET_KEY="$(python -c "import secrets; print(secrets.token_hex(32))")"
 
 ## Что добавить дальше
 
-1. **Комментарии** (миграция `005_add_comments`)
-2. **Загрузка аватарок** (`request.files` → `static/uploads/`)
-3. **Редактирование профиля**
-4. **Друзья** (миграция `006_add_friendships`)
-5. **Мессенджер** (Flask-SocketIO для WebSocket)
+1. **Загрузка аватарок** (`request.files` → `static/uploads/`)
+2. **Редактирование профиля**
+3. **Друзья** (миграция `006_add_friendships`)
+4. **Мессенджер** (Flask-SocketIO для WebSocket)
+5. **Пагинация комментариев** (как у постов, но внутри ветки)
 
 ## Правило вайбкодинга
 
