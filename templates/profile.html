@@ -141,13 +141,21 @@
                     <span class="text-[11px] text-emerald-600 font-medium shrink-0 pt-1">Online</span>
                 </div>
 
-                <!-- Подробная информация (сворачиваемый спойлер в стиле ВК) -->
+                <!-- Подробная информация: редактируемые поля (inline по клику,
+                     как статус) + «Дата регистрации» (авто, не редактируется) -->
                 <div class="mt-4 pt-3 border-t border-gray-100 text-xs">
                     <div class="space-y-1.5 text-gray-600">
-                        <div class="flex items-center gap-2">
-                            <span class="text-gray-400 w-28 shrink-0">День рождения:</span>
-                            <span class="text-gray-800 font-medium">не указан</span>
-                        </div>
+                        {% set _detail_owner = current_user and current_user['username'] == user.username %}
+                        {% with p_user=user, field='birthday', label='День рождения',
+                               value=user.birthday, input_type='date', max_len=10,
+                               is_owner=_detail_owner, edit_mode=false %}
+                        {% include '_profile_detail_field.html' %}
+                        {% endwith %}
+                        {% with p_user=user, field='city', label='Город',
+                               value=user.city, input_type='text', max_len=60,
+                               is_owner=_detail_owner, edit_mode=false %}
+                        {% include '_profile_detail_field.html' %}
+                        {% endwith %}
                         <div class="flex items-center gap-2">
                             <span class="text-gray-400 w-28 shrink-0">Дата регистрации:</span>
                             <span class="text-gray-800">{{ user.created_at[:10] }}</span>

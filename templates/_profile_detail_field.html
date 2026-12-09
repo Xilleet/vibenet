@@ -1,0 +1,55 @@
+{# Одна строка блока «Подробная информация» с inline-редактированием.
+   Общий шаблон для всех редактируемых полей (birthday, city и т.п.) —
+   параметризуется через with: field, label, value, input_type, max_len,
+   is_owner, edit_mode. По механике — копия _profile_status.html:
+   обёртка #detail-<field> swap outerHTML, GET ?edit=1 — форма, POST — сохранение.
+   Чужому пользователю показывается только значение (без ✎ и без «указать»). #}
+<div id="detail-{{ field }}" class="flex items-center gap-2 group/detail">
+    {% if edit_mode %}
+    <form hx-post="{{ url_for('profile_detail', username=p_user.username, field=field) }}"
+          hx-target="#detail-{{ field }}"
+          hx-swap="outerHTML"
+          class="flex items-center gap-2 w-full">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <span class="text-gray-400 w-28 shrink-0">{{ label }}:</span>
+        <input type="{{ input_type }}" name="value" value="{{ value or '' }}" autofocus
+               maxlength="{{ max_len }}"
+               class="flex-1 max-w-[200px] bg-white dark:bg-[#161b22] border border-[#0077FF] rounded-lg px-2.5 py-1 text-xs focus:outline-none text-gray-900 dark:text-gray-100">
+        <button type="submit"
+                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs px-2.5 py-1 rounded-lg transition font-medium">
+            OK
+        </button>
+        <button type="button"
+                hx-get="{{ url_for('profile_detail', username=p_user.username, field=field) }}"
+                hx-target="#detail-{{ field }}"
+                hx-swap="outerHTML"
+                class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 px-1 py-1">
+            ✕
+        </button>
+    </form>
+    {% else %}
+    {% set shown = (value | ru_date) if field == 'birthday' else value %}
+    <span class="text-gray-400 w-28 shrink-0">{{ label }}:</span>
+    {% if shown %}
+    <span class="text-gray-800 font-medium">{{ shown }}</span>
+    {% if is_owner %}
+    <button type="button"
+            hx-get="{{ url_for('profile_detail', username=p_user.username, field=field, edit=1) }}"
+            hx-target="#detail-{{ field }}"
+            hx-swap="outerHTML"
+            title="Редактировать"
+            class="opacity-0 group-hover/detail:opacity-100 text-gray-400 hover:text-[#0077FF] text-xs transition">
+        ✎
+    </button>
+    {% endif %}
+    {% elif is_owner %}
+    <button type="button"
+            hx-get="{{ url_for('profile_detail', username=p_user.username, field=field, edit=1) }}"
+            hx-target="#detail-{{ field }}"
+            hx-swap="outerHTML"
+            class="text-gray-400 hover:text-[#0077FF] italic transition">
+        указать
+    </button>
+    {% endif %}
+    {% endif %}
+</div>

@@ -338,6 +338,26 @@ def chat_day_filter(iso_str):
         return f'{d.day} {month} {d.year}'
     return f'{d.day} {month}'
 
+# Полные названия месяцев в родительном падеже — для поля «День рождения»
+# («9 декабря 1990»), где краткая форма «9 дек» смотрелась бы суховато.
+MONTHS_RU_FULL = (
+    '', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
+)
+
+
+@app.template_filter('ru_date')
+def ru_date_filter(value):
+    """'1990-12-09' -> '9 декабря 1990'. Пусто/невалид -> ''.
+    Для поля «День рождения» в блоке «Подробная информация» профиля."""
+    if not value:
+        return ''
+    try:
+        d = datetime.fromisoformat(str(value)).date()
+    except ValueError:
+        return ''
+    return f'{d.day} {MONTHS_RU_FULL[d.month]} {d.year}'
+
 # ---------------------------------------------------------------------------
 # Логирование запросов
 # ---------------------------------------------------------------------------
@@ -1565,6 +1585,76 @@ def profile_status(username):
     edit_mode = is_owner and request.args.get('edit') == '1'
     return render_template(
         '_profile_status.html', p_user=target, is_owner=is_owner, edit_mode=edit_mode
+    )
+
+
+# Редактируемые поля блока «Подробная информация». Ключ field
+# прошит в этом словаре, поэтому подстановка {field} в SQL ниже безопасна —
+# пользовательский ввод туда не попадает, только значения из whitelist.
+PROFILE_DETAIL_FIELDS = {
+    'birthday': {'label': 'День рождения', 'max_len': 10, 'input_type': 'date'},
+    'city':     {'label': 'Город',         'max_len': 60, 'input_type': 'text'},
+}
+
+
+@app.route('/profile/<username>/detail/<field>', methods=['GET', 'POST'])
+def profile_detail(username, field):
+    """Inline HTMX-редактирование полей «Подробной информации» (город, день
+    рождения) — точная копия механики profile_status, но для произвольного
+    поля из whitelist PROFILE_DETAIL_FIELDS.
+
+      * GET  /profile/<user>/detail/<field>          — отображение значения;
+      * GET  ...?edit=1 (только владелец)            — форма inline-редактирования;
+      * POST ...                                       — сохранение, ответ — фрагмент отображения.
+
+    Дата рождения хранится как 'YYYY-MM-DD' (input type=date), отображается
+    через фильтр ru_date («9 декабря 1990»). Невалидная/подделанная дата
+    молча сбрасывается в пусто (= «не указан»). Город — простой текст ≤60.
+    """
+    spec = PROFILE_DETAIL_FIELDS.get(field)
+    if not spec:
+        abort(404)
+    user = current_user()
+    conn = get_db()
+    target = conn.execute(
+        'SELECT id, username, birthday, city FROM users WHERE username = ?',
+        (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+
+    is_owner = bool(user and user['username'] == username)
+
+    if request.method == 'POST':
+        if not is_owner:
+            abort(403)
+        value = request.form.get('value', '').strip()[:spec['max_len']]
+        if field == 'birthday' and value:
+            try:
+                datetime.strptime(value, '%Y-%m-%d')
+            except ValueError:
+                value = ''
+        conn.execute(
+            f'UPDATE users SET {field} = ? WHERE id = ?', (value, target['id'])
+        )
+        conn.commit()
+        target = conn.execute(
+            'SELECT id, username, birthday, city FROM users WHERE id = ?',
+            (target['id'],)
+        ).fetchone()
+        return render_template(
+            '_profile_detail_field.html', p_user=target, field=field,
+            label=spec['label'], value=target[field],
+            input_type=spec['input_type'], max_len=spec['max_len'],
+            is_owner=is_owner, edit_mode=False,
+        )
+
+    edit_mode = is_owner and request.args.get('edit') == '1'
+    return render_template(
+        '_profile_detail_field.html', p_user=target, field=field,
+        label=spec['label'], value=target[field],
+        input_type=spec['input_type'], max_len=spec['max_len'],
+        is_owner=is_owner, edit_mode=edit_mode,
     )
 
 @app.route('/profile/<username>/edit', methods=['GET', 'POST'])

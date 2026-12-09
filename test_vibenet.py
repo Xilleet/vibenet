@@ -1075,6 +1075,61 @@ def test_profile_status_inline_edit_and_permissions(client):
     assert 'Кожу на VibeNet прямо сейчас!' in profile_html
 
 
+def test_profile_detail_inline_edit_and_permissions(client):
+    """PROF-14: inline-редактирование полей «Подробной информации» (город,
+    день рождения) — по механике статуса. Владелец меняет по клику, чужой
+    не может (403 на POST, и не получает форму на GET ?edit=1)."""
+    # Мария пытается изменить день рождения Ивана -> 403
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/detail/birthday', data={
+        'value': '2000-01-01', 'csrf_token': token,
+    })
+    assert resp.status_code == 403
+
+    # Чужой не получает форму редактирования даже с ?edit=1 — только отображение
+    resp = client.get('/profile/ivan/detail/birthday?edit=1')
+    assert resp.status_code == 200
+    assert '<input' not in resp.get_data(as_text=True)
+
+    # Иван открывает форму дня рождения -> input type=date
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.get('/profile/ivan/detail/birthday?edit=1')
+    assert resp.status_code == 200
+    assert 'type="date"' in resp.get_data(as_text=True)
+
+    # Иван сохраняет день рождения -> отображается по-русски «9 декабря 1990»
+    resp = client.post('/profile/ivan/detail/birthday', data={
+        'value': '1990-12-09', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert '9 декабря 1990' in resp.get_data(as_text=True)
+
+    # И на самой странице профиля — то же значение
+    profile_html = client.get('/profile/ivan').get_data(as_text=True)
+    assert '9 декабря 1990' in profile_html
+
+    # Иван сохраняет город -> «Москва»
+    resp = client.post('/profile/ivan/detail/city', data={
+        'value': 'Москва', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert 'Москва' in resp.get_data(as_text=True)
+    assert 'Москва' in client.get('/profile/ivan').get_data(as_text=True)
+
+    # Невалидная дата молча сбрасывается в «не указан» (-> кнопка «указать»)
+    resp = client.post('/profile/ivan/detail/birthday', data={
+        'value': '1990-13-40', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert 'указать' in resp.get_data(as_text=True)
+
+    # Неизвестное поле -> 404
+    resp = client.get('/profile/ivan/detail/bio')
+    assert resp.status_code == 404
+
+
 # ---------------------------------------------------------------------------
 # 16. Форма аватара (rect/circle/squircle) и миниатюры
 # ---------------------------------------------------------------------------
