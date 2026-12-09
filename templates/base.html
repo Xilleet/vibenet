@@ -164,8 +164,18 @@
             }
         }
 
-        /* Делает надпись VibeNet кристально белой в любой теме */
+        /* Делает надпись VibeNet кристально белой в любой теме.
+           В шапке это безопасно: её фон всегда тёмный (--color-header). */
         .logo-text-white {
+            filter: brightness(0) invert(1);
+        }
+
+        /* Welcome-страница: лого-текст инвертируется в белый ТОЛЬКО в тёмной
+           теме. На welcome логотип лежит в основной области, фон которой
+           зависит от темы (светлый в light, тёмный в dark). Безусловный
+           .logo-text-white сделал бы тёмный текст белым и на светлом фоне —
+           невидимым. Поэтому отдельный класс с dark-scoped фильтром. */
+        [data-theme="dark"] .welcome-logo-text {
             filter: brightness(0) invert(1);
         }
     </style>
@@ -196,7 +206,9 @@
                     </div>
                 </div>
             </a>
-            <form action="{{ url_for('search') }}" method="get" class="flex-1 max-w-md relative group">
+            {% if current_user %}
+            <form action="{{ url_for('search') }}" method="get"
+                  class="flex-1 max-w-md relative group">
                 <input type="search" name="q" value="{{ request.args.get('q', '') }}"
                        placeholder="Поиск людей и постов..."
                        autocomplete="off"
@@ -207,6 +219,7 @@
                 <div id="quick-search-results"
                      class="hidden group-focus-within:block absolute left-0 right-0 top-full mt-1.5 z-30"></div>
             </form>
+            {% endif %}
             <nav class="ml-auto flex items-center gap-4 text-sm shrink-0">
                 <a href="{{ url_for('feed') }}" class="hidden md:inline hover:underline">Лента</a>
                 {% if current_user %}
@@ -247,7 +260,7 @@
     </header>
 
     <!-- Основной контент страницы -->
-    {% set show_sidebar = request.endpoint not in ('login', 'register') %}
+    {% set show_sidebar = request.endpoint not in ('login', 'register') and current_user %}
     {% set is_my_profile = request.endpoint in ('profile', 'profile_edit') and current_user and request.view_args.get('username') == current_user['username'] %}
     {% set is_my_friends = request.endpoint == 'friends_list' and current_user and request.view_args.get('username') == current_user['username'] %}
     {% set is_messages = request.endpoint in ('messages_inbox', 'chat') %}

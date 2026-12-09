@@ -339,7 +339,11 @@ def test_messenger_chat_and_204_polling(client):
 
 
 def test_search_cyrillic(client):
-    """Поиск находит кириллицу в нижнем регистре и по bio, и по постам."""
+    """Поиск находит кириллицу в нижнем регистре и по bio, и по постам.
+
+    Логинимся заранее: контент (включая /search) скрыт от анонимов —
+    анонимный GET /search редиректит на /login, а не отдаёт результаты."""
+    login(client, 'ivan', 'ivan123')
     html = client.get('/search?q=кофе').get_data(as_text=True)
     assert 'Иван Петров' in html
 
@@ -785,3 +789,80 @@ def test_backup_cli_backup_default_subcommand(client, tmp_path, capsys):
     assert len(files) == 1
     out = capsys.readouterr().out
     assert 'бэкап создан' in out
+
+
+# ---------------------------------------------------------------------------
+# 11. Скрытие контента от неавторизованных
+# ---------------------------------------------------------------------------
+
+def test_anonymous_root_shows_welcome_not_feed(client):
+    """Анонимный GET / отдаёт welcome-страницу (200), а не ленту постов.
+    Welcome отличается от ленты наличием кнопок «Создать аккаунт»/«Войти»
+    и отсутствием постов сидов (текста ivan/мария)."""
+    resp = client.get('/')
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert 'Создать аккаунт' in body
+    # Лента постов анониму не видна: сеяные посты не должны попасть на welcome.
+    assert 'Гифка в ленте' not in body
+
+
+def test_anonymous_content_routes_redirect_to_login(client):
+    """Все контентные эндпоинты редиректят анонима на /login (302).
+    Покрывает: профиль, пост, поиск, быстрый поиск, список друзей."""
+    for url in ('/profile/ivan', '/post/1', '/search', '/search/quick?q=иван', '/friends/ivan'):
+        resp = client.get(url)
+        assert resp.status_code == 302, f'{url} ожидался 302, получен {resp.status_code}'
+        assert '/login' in resp.headers.get('Location', '')
+
+
+def test_anonymous_post_with_csrf_redirects_to_login(client):
+    """Анонимный POST /post с валидным CSRF-токеном редиректит на /login:
+    CSRF проверяется первым (токен валиден → пропускает), затем require_auth
+    видит анонима и редиректит. Без CSRF было бы 400 — это отдельный тест."""
+    token = csrf(client)  # GET / генерирует токен в сессии
+    resp = client.post('/post', data={'content': 'spam', 'csrf_token': token})
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_anonymous_htmx_fragment_redirects(client):
+    """HTMX-запрос к защищённому фрагменту от анонима → 302 на /login.
+    HTMX на клиенте последует за Location — единое поведение с обычными
+    запросами, без спец-фрагмента."""
+    resp = client.get('/search/quick?q=иван', headers={'HX-Request': 'true'})
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_anonymous_auth_routes_stay_public(client):
+    """/login и /register остаются публичными — аноним их видит (200),
+    не редирект. Иначе он не сможет войти."""
+    assert client.get('/login').status_code == 200
+    assert client.get('/register').status_code == 200
+
+
+def test_logged_in_root_shows_feed_not_welcome(client):
+    """Авторизованный GET / отдаёт ленту постов, а не welcome."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/')
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    # Welcome-кнопки у авторизованного не должно быть.
+    assert 'Создать аккаунт' not in body
+
+
+def test_logged_in_accesses_profile_after_login(client):
+    """Авторизованный пользователь открывает профиль — 200, не редирект.
+    Гарантирует, что require_auth не режет легитимных залогиненных."""
+    login(client, 'maria', 'maria123')
+    resp = client.get('/profile/ivan')
+    assert resp.status_code == 200
+    assert 'Иван' in resp.get_data(as_text=True)
+
+
+def test_anonymous_nav_poll_still_204(client):
+    """/nav-poll для анонима остаётся 204 (как и до SAFE-13) — он в
+    PUBLIC_ENDPOINTS, потому что уже сам тихо молчит без пользователя;
+    редиректить его на /login было бы лишним шумом."""
+    assert client.get('/nav-poll').status_code == 204
