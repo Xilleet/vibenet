@@ -866,3 +866,54 @@ def test_anonymous_nav_poll_still_204(client):
     PUBLIC_ENDPOINTS, потому что уже сам тихо молчит без пользователя;
     редиректить его на /login было бы лишним шумом."""
     assert client.get('/nav-poll').status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# 12. Кнопки «Назад» на глубоких страницах
+# ---------------------------------------------------------------------------
+
+def test_back_button_on_post_detail(client):
+    """На странице поста есть «Назад» со ссылкой на ленту.
+    Раньше там была синяя текст-ссылка «← Вернуться в ленту» — теперь
+    единый ghost-chevron-кнопка из _back_button.html."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/post/1')
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert 'Назад' in body
+    # chevron-left SVG присутствует (путь стрелки влево)
+    assert '15.75 19.5L8.25 12l7.5-7.5' in body
+    # ссылка ведёт на ленту
+    assert 'href="/"' in body
+
+
+def test_back_button_on_profile_edit(client):
+    """На редактировании профиля есть «Назад» со ссылкой на сам профиль.
+    До кнопки там была только «Отмена» внутри формы — теперь и сверху тоже."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/profile/ivan/edit')
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert 'Назад' in body
+    # ссылка ведёт на профиль редактируемого пользователя
+    assert 'href="/profile/ivan"' in body
+
+
+def test_back_button_on_search(client):
+    """На странице поиска есть «Назад» со ссылкой на ленту."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/search')
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert 'Назад' in body
+    assert 'href="/"' in body
+
+
+def test_back_button_old_text_link_removed_from_post_detail(client):
+    """Старая синяя текст-ссылка «← Вернуться в ленту» убрана — иначе была
+    бы дублирующая навигация рядом с новой кнопкой. Проверяем отсутствие
+    именно её отличительного текста."""
+    login(client, 'ivan', 'ivan123')
+    body = client.get('/post/1').get_data(as_text=True)
+    assert 'Вернуться в ленту' not in body
+    assert '←' not in body

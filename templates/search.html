@@ -1,9 +1,11 @@
 {% extends 'base.html' %}
+{% from '_back_button.html' import back_button %}
 
 {% block title %}{% if q %}Поиск: {{ q }}{% else %}Поиск{% endif %} · VibeNet{% endblock %}
 
 {% block content %}
 <div class="space-y-4">
+    <div>{{ back_button(url_for('feed')) }}</div>
     <section class="bg-white rounded-xl shadow-sm p-4">
         <h1 class="text-xl font-bold mb-3">Поиск</h1>
         <form action="{{ url_for('search') }}" method="get" class="flex gap-2">

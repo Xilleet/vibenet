@@ -1,0 +1,23 @@
+{# Кнопка «Назад» — переиспользуемый макрос.
+
+   Стиль: ghost (secondary, не primary) — chevron-left + текст, без заливки,
+   hover-подсветка как у элементов сайдбара. Соответствует visual design doc:
+   «кнопки — умеренное скругление», и не конкурирует по весу с primary-действиями
+   (Сохранить, Опубликовать). Тёмная тема берётся сквозь dark-override'ы base.html
+   (.text-gray-700 → --color-text-secondary, .hover:bg-gray-100 → --color-surface-hover).
+
+   href — ЯВНАЯ ссылка на разумного родителя (post_detail→лента,
+   profile_edit→профиль, search→лента), не history.back(): предсказуемо и не
+   уводит с сайта на внешний реферер.
+
+   Используется на «глубоких» страницах вне сайдбара/нижней нав — там, где
+   постоянная навигация не даёт быстрого пути назад. #}
+{% macro back_button(href, label='Назад') %}
+<a href="{{ href }}"
+   class="inline-flex items-center gap-1.5 text-gray-700 hover:bg-gray-100 rounded-lg px-2.5 py-1.5 text-sm font-medium transition">
+    <svg class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5L8.25 12l7.5-7.5" />
+    </svg>
+    {{ label }}
+</a>
+{% endmacro %}

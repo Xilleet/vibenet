@@ -221,8 +221,8 @@
             </form>
             {% endif %}
             <nav class="ml-auto flex items-center gap-4 text-sm shrink-0">
-                <a href="{{ url_for('feed') }}" class="hidden md:inline hover:underline">Лента</a>
                 {% if current_user %}
+                <a href="{{ url_for('feed') }}" class="hidden md:inline hover:underline">Лента</a>
                 <a href="{{ url_for('profile', username=current_user['username']) }}" class="hidden md:inline hover:underline">Моя страница</a>
                 <!-- logout — POST, не GET. Так делает большинство сайтов:
                      GET-запрос не должен менять состояние (выход = смена состояния). -->

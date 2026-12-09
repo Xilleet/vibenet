@@ -57,12 +57,10 @@
             {% endif %}
 
             <div class="mt-3 pt-3 border-t border-gray-100 flex items-center gap-4 text-xs text-gray-500">
-                <a href="{{ url_for('friends_list', username=user.username) }}"
-                   class="hover:text-[#0077FF] hover:underline font-medium text-gray-700">
-                    {{ friends_count }} {{ friends_count|plural('друг', 'друга', 'друзей') }}
                 <a id="profile-friends-count"
                    href="{{ url_for('friends_list', username=user.username) }}"
                    class="hover:text-[#0077FF] hover:underline font-medium text-gray-700">
+                    {{ friends_count }} {{ friends_count|plural('друг', 'друга', 'друзей') }}
                 </a>
                 <span>{{ posts|length }} {{ posts|length|plural('запись', 'записи', 'записей') }} на странице</span>
                 {% if current_user and current_user['username'] == user.username %}
