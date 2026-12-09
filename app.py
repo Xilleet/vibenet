@@ -358,6 +358,26 @@ def ru_date_filter(value):
         return ''
     return f'{d.day} {MONTHS_RU_FULL[d.month]} {d.year}'
 
+# Online-статус: пользователь считается «в сети», если его
+# last_seen_at свежее ONLINE_THRESHOLD_SEC секунд. Heartbeat (update_presence)
+# пишет last_seen_at не чаще PRESENCE_WRITE_INTERVAL — иначе каждое
+# HTMX-поллинг-сообщений плодило бы записи в users.
+ONLINE_THRESHOLD_SEC = 300      # 5 минут
+PRESENCE_WRITE_INTERVAL = 60    # троттлинг записи heartbeat'а
+
+
+@app.template_filter('is_online')
+def is_online_filter(last_seen_at):
+    """last_seen_at (ISO) -> bool: True, если свежее ONLINE_THRESHOLD_SEC секунд.
+    Пусто/невалид/отсутствует -> False. В шаблонах: {% if f.last_seen_at|is_online %}."""
+    if not last_seen_at:
+        return False
+    try:
+        d = datetime.fromisoformat(last_seen_at)
+    except ValueError:
+        return False
+    return (datetime.now() - d).total_seconds() < ONLINE_THRESHOLD_SEC
+
 # ---------------------------------------------------------------------------
 # Логирование запросов
 # ---------------------------------------------------------------------------
@@ -514,6 +534,38 @@ def require_auth():
     if current_user() is not None:
         return None
     return redirect(url_for('login'))
+
+
+@app.before_request
+def update_presence():
+    """Heartbeat online-статуса (PROF-13): для залогиненного пользователя
+    обновляет users.last_seen_at, но не чаще раза в PRESENCE_WRITE_INTERVAL
+    секунд. Троттлинг — через session['last_heartbeat']: иначе каждое
+    HTMX-поллинговое сообщение о диалогах плодило бы запись в users.
+
+    Зарегистрирован ПОСЛЕ require_auth: если тот перенаправил анонима
+    (302 на /login), цепочка before_request прерывается и heartbeat не
+    выполнится. Анонимам last_seen_at не нужен. current_user() здесь НЕ
+    зовём — лишний SELECT ни к чему, id берём прямо из session."""
+    uid = session.get('user_id')
+    if not uid:
+        return None
+    now = datetime.now()
+    last_hb = session.get('last_heartbeat')
+    if last_hb:
+        try:
+            if (now - datetime.fromisoformat(last_hb)).total_seconds() < PRESENCE_WRITE_INTERVAL:
+                return None
+        except ValueError:
+            pass  # битая строка в сессии — просто перезапишем
+    stamp = now.isoformat(timespec='seconds')
+    conn = get_db()
+    conn.execute(
+        'UPDATE users SET last_seen_at = ? WHERE id = ?', (stamp, uid)
+    )
+    conn.commit()
+    session['last_heartbeat'] = stamp
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1902,8 +1954,10 @@ def friends_list(username):
     if not p_user:
         abort(404)
 
+    # last_seen_at и status — для online-точки и hover-мини-карточки (PROF-13).
     friends = conn.execute('''
-        SELECT users.id, users.username, users.full_name, users.avatar_path
+        SELECT users.id, users.username, users.full_name, users.avatar_path,
+               users.last_seen_at, users.status
         FROM friendships
         JOIN users ON users.id = CASE WHEN friendships.requester_id = ?
                                        THEN friendships.addressee_id
@@ -2030,9 +2084,11 @@ def profile(username):
           AND (requester_id = ? OR addressee_id = ?)
     ''', (user['id'], user['id'])).fetchone()[0]
 
-    # Виджет друзей: до 6 человек для сетки 3x2 в левой колонке
+    # Виджет друзей: до 6 человек для сетки 3x2 в левой колонке.
+    # last_seen_at и status — для online-точки и hover-мини-карточки (PROF-13).
     friends_preview = conn.execute('''
-        SELECT users.id, users.username, users.full_name, users.avatar_path
+        SELECT users.id, users.username, users.full_name, users.avatar_path,
+               users.last_seen_at, users.status
         FROM friendships
         JOIN users ON users.id = CASE WHEN friendships.requester_id = ?
                                        THEN friendships.addressee_id

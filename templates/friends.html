@@ -58,10 +58,17 @@
            роута friends_list). #}
         <div class="divide-y divide-gray-100">
             {% for f in friends %}
+            {% set online = f.last_seen_at|is_online %}
             <div class="flex items-center gap-3 py-2">
-                {% with av_user=f, av_size='w-10 h-10 text-sm' %}
-                {% include '_avatar.html' %}
-                {% endwith %}
+                <div class="relative group/friend shrink-0">
+                    {% with av_user=f, av_size='w-10 h-10 text-sm' %}
+                    {% include '_avatar.html' %}
+                    {% endwith %}
+                    {% if online %}
+                    <span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-emerald-500 border-2 border-white rounded-full"></span>
+                    {% endif %}
+                    {% include '_friend_hover_card.html' %}
+                </div>
                 <a href="{{ url_for('profile', username=f.username) }}"
                    class="text-sm font-medium hover:underline flex-1">{{ f.full_name }}</a>
                 {% if is_owner %}

@@ -95,18 +95,25 @@
                 {% if friends_preview %}
                 <div class="grid grid-cols-3 gap-2 text-center">
                     {% for f in friends_preview %}
-                    <a href="{{ url_for('profile', username=f.username) }}" class="group block">
-                        <div class="mx-auto w-12 h-12 rounded-xl overflow-hidden bg-[#0077FF] text-white flex items-center justify-center font-bold text-sm shadow-sm group-hover:opacity-90 transition">
-                            {% if f.avatar_path %}
-                            <img src="{{ url_for('static', filename=f.avatar_path) }}" alt="{{ f.full_name }}" class="w-full h-full object-cover">
-                            {% else %}
-                            {{ f.full_name[0] }}
-                            {% endif %}
-                        </div>
-                        <span class="block text-[11px] text-gray-600 truncate mt-1 group-hover:text-[#0077FF] leading-tight">
-                            {{ f.full_name.split()[0] }}
-                        </span>
-                    </a>
+                    {% set online = f.last_seen_at|is_online %}
+                    <div class="group/friend relative">
+                        <a href="{{ url_for('profile', username=f.username) }}" class="block">
+                            <div class="mx-auto w-12 h-12 rounded-xl overflow-hidden bg-[#0077FF] text-white flex items-center justify-center font-bold text-sm shadow-sm group-hover/friend:opacity-90 transition relative">
+                                {% if f.avatar_path %}
+                                <img src="{{ url_for('static', filename=f.avatar_path) }}" alt="{{ f.full_name }}" class="w-full h-full object-cover">
+                                {% else %}
+                                {{ f.full_name[0] }}
+                                {% endif %}
+                                {% if online %}
+                                <span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-emerald-500 border-2 border-white rounded-full"></span>
+                                {% endif %}
+                            </div>
+                            <span class="block text-[11px] text-gray-600 truncate mt-1 group-hover/friend:text-[#0077FF] leading-tight">
+                                {{ f.full_name.split()[0] }}
+                            </span>
+                        </a>
+                        {% include '_friend_hover_card.html' %}
+                    </div>
                     {% endfor %}
                 </div>
                 {% else %}
@@ -138,7 +145,11 @@
                         {% include '_profile_status.html' %}
                         {% endwith %}
                     </div>
+                    {% if user.last_seen_at|is_online %}
                     <span class="text-[11px] text-emerald-600 font-medium shrink-0 pt-1">Online</span>
+                    {% else %}
+                    <span class="text-[11px] text-gray-400 font-medium shrink-0 pt-1">не в сети</span>
+                    {% endif %}
                 </div>
 
                 <!-- Подробная информация: редактируемые поля (inline по клику,

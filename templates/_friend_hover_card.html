@@ -1,0 +1,29 @@
+{# Мини-карточка друга, всплывающая при наведении на аватар (online-статус, PROF-13).
+   Используется в виджете друзей (profile.html) и в списке /friends (friends.html).
+   Контекст родителя: f (username, full_name, status, last_seen_at) и online (bool).
+   Позиционирование — absolute относительно обёртки .group/friend.relative:
+   появляется снизу-слева, плавно (opacity + scale), поверх контента (z-50). #}
+<div class="absolute left-0 top-full mt-1 z-50 w-48
+            opacity-0 pointer-events-none scale-95
+            group-hover/friend:opacity-100 group-hover/friend:pointer-events-auto group-hover/friend:scale-100
+            transition origin-top-left duration-150
+            bg-white border border-gray-200 rounded-xl shadow-lg p-3 text-left">
+    <a href="{{ url_for('profile', username=f.username) }}"
+       class="block text-sm font-bold text-gray-900 hover:text-[#0077FF] truncate">{{ f.full_name }}</a>
+    <div class="flex items-center gap-1.5 mt-0.5 text-[11px]">
+        {% if online %}
+        <span class="w-2 h-2 bg-emerald-500 rounded-full"></span>
+        <span class="text-emerald-600 font-medium">Online</span>
+        {% else %}
+        <span class="w-2 h-2 bg-gray-300 rounded-full"></span>
+        <span class="text-gray-400">не в сети</span>
+        {% endif %}
+    </div>
+    {% if f.status %}
+    <p class="text-xs text-gray-600 mt-1.5 line-clamp-2 leading-snug">{{ f.status }}</p>
+    {% endif %}
+    <a href="{{ url_for('chat', username=f.username) }}"
+       class="mt-2 inline-flex items-center gap-1 text-[11px] text-[#0077FF] hover:underline font-medium">
+        Написать →
+    </a>
+</div>

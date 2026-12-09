@@ -13,6 +13,7 @@ import io
 import logging
 import os
 import sqlite3
+from datetime import datetime, timedelta
 
 import pytest
 from PIL import Image
@@ -1128,6 +1129,113 @@ def test_profile_detail_inline_edit_and_permissions(client):
     # Неизвестное поле -> 404
     resp = client.get('/profile/ivan/detail/bio')
     assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 17. Online-статус друзей + hover-мини-карточка (PROF-13)
+# ---------------------------------------------------------------------------
+
+def _set_last_seen(username, iso):
+    """Прямая запись users.last_seen_at в тестовой БД (в обход heartbeat)."""
+    conn = db.connect_db()
+    conn.execute('UPDATE users SET last_seen_at = ? WHERE username = ?', (iso, username))
+    conn.commit()
+    conn.close()
+
+
+def _make_friends(user_a, user_b):
+    """Создаёт принятую дружбу user_a <-> user_b прямо в тестовой БД."""
+    conn = db.connect_db()
+    a = conn.execute('SELECT id FROM users WHERE username = ?', (user_a,)).fetchone()['id']
+    b = conn.execute('SELECT id FROM users WHERE username = ?', (user_b,)).fetchone()['id']
+    conn.execute(
+        'INSERT INTO friendships (requester_id, addressee_id, status, created_at) '
+        'VALUES (?, ?, ?, ?)',
+        (a, b, 'accepted', datetime.now().isoformat(timespec='seconds')),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_is_online_filter_threshold():
+    """Фильтр is_online: свежее < 5мин — True; пусто/старее/битое — False."""
+    f = app.jinja_env.filters['is_online']
+    assert f(datetime.now().isoformat(timespec='seconds')) is True
+    assert f((datetime.now() - timedelta(minutes=1)).isoformat(timespec='seconds')) is True
+    assert f((datetime.now() - timedelta(minutes=10)).isoformat(timespec='seconds')) is False
+    assert f('') is False
+    assert f(None) is False
+    assert f('не-дата') is False
+
+
+def test_presence_heartbeat_sets_last_seen_at(client):
+    """Залогиненный запрос обновляет users.last_seen_at, и свой профиль
+    помечается реальным «Online» (а не захардкоженной строкой)."""
+    # До входа — last_seen_at пуст (никаких heartbeat-запросов ещё не было)
+    conn = db.connect_db()
+    before = conn.execute("SELECT last_seen_at FROM users WHERE username='ivan'").fetchone()[0]
+    conn.close()
+    assert before == ''
+
+    # login() идёт с follow_redirects=True — GET после редиректа залогиненного
+    # пользователя и запускает heartbeat (before_request update_presence)
+    login(client, 'ivan', 'ivan123')
+
+    conn = db.connect_db()
+    after = conn.execute("SELECT last_seen_at FROM users WHERE username='ivan'").fetchone()[0]
+    conn.close()
+    assert after  # непусто
+    assert app.jinja_env.filters['is_online'](after) is True
+
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert '>Online<' in html
+    assert 'не в сети' not in html
+
+
+def test_profile_offline_when_stale(client):
+    """Чужой профиль со старым last_seen_at помечается «не в сети»."""
+    _set_last_seen('ivan', (datetime.now() - timedelta(minutes=30)).isoformat(timespec='seconds'))
+    login(client, 'maria', 'maria123')  # heartbeat освежит Марию, а не Ивана
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'не в сети' in html
+    assert '>Online<' not in html
+
+
+def test_friends_widget_online_dot_and_hover_card(client):
+    """Виджет друзей: зелёная точка на онлайн-аватаре + hover-карточка
+    (имя, Online, «Написать» → /messages/<username>). Офлайн — точки нет."""
+    _make_friends('ivan', 'maria')
+    _set_last_seen('maria', datetime.now().isoformat(timespec='seconds'))
+
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+
+    # Точка на аватаре (уникальная сигнатура: border-2 border-white)
+    assert 'bg-emerald-500 border-2 border-white rounded-full' in html
+    # Hover-карточка: имя, онлайн-метка, ссылка на диалог
+    assert 'Мария Сидорова' in html
+    assert 'Написать' in html
+    assert '/messages/maria' in html
+    assert '>Online<' in html
+
+    # Офлайн: точки на аватаре нет, в карточке «не в сети»
+    _set_last_seen('maria', (datetime.now() - timedelta(minutes=30)).isoformat(timespec='seconds'))
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'bg-emerald-500 border-2 border-white rounded-full' not in html
+    assert 'не в сети' in html
+
+
+def test_friends_list_hover_card(client):
+    """Страница /friends: hover-карточка друга с «Написать» и онлайн-меткой."""
+    _make_friends('ivan', 'maria')
+    _set_last_seen('maria', datetime.now().isoformat(timespec='seconds'))
+
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/friends/ivan').get_data(as_text=True)
+    assert 'Мария Сидорова' in html
+    assert 'Написать' in html
+    assert '/messages/maria' in html
+    assert '>Online<' in html
 
 
 # ---------------------------------------------------------------------------
