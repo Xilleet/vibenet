@@ -529,6 +529,42 @@ def test_rate_limit_disabled_by_config(client):
         assert resp.status_code == 200
 
 
+def test_rate_limit_messages_blocks_after_20(client):
+    """21-е сообщение в чате (/messages/<user>) в пределах 60с отбивается 429."""
+    _enable_rate_limiting()
+    try:
+        login(client, 'ivan', 'ivan123')
+        token = csrf(client)
+        for i in range(20):
+            resp = client.post('/messages/maria', data={
+                'content': f'msg {i}', 'csrf_token': token,
+            })
+            assert resp.status_code in (200, 302)
+        resp = client.post('/messages/maria', data={
+            'content': 'flood', 'csrf_token': token,
+        })
+        assert resp.status_code == 429
+        assert 'Retry-After' in resp.headers
+    finally:
+        _disable_rate_limiting()
+
+
+def test_rate_limit_friend_toggle_in_write_group(client):
+    """Заявки в друзья входят в группу write и блокируются 11-й попыткой."""
+    _enable_rate_limiting()
+    try:
+        login(client, 'ivan', 'ivan123')
+        token = csrf(client)
+        for _ in range(10):
+            resp = client.post('/friend/maria', data={'csrf_token': token})
+            assert resp.status_code in (200, 302)
+        resp = client.post('/friend/maria', data={'csrf_token': token})
+        assert resp.status_code == 429
+        assert 'Retry-After' in resp.headers
+    finally:
+        _disable_rate_limiting()
+
+
 # ---------------------------------------------------------------------------
 # 9. Логирование (access / security / error)
 # ---------------------------------------------------------------------------
@@ -917,3 +953,96 @@ def test_back_button_old_text_link_removed_from_post_detail(client):
     body = client.get('/post/1').get_data(as_text=True)
     assert 'Вернуться в ленту' not in body
     assert '←' not in body
+
+
+# ---------------------------------------------------------------------------
+# 13. Безопасность сессий и ProxyFix
+# ---------------------------------------------------------------------------
+
+def test_session_cookie_security_flags(client):
+    """Сессионная cookie выставляется с флагами HttpOnly и SameSite=Lax."""
+    resp = client.get('/')
+    cookies = resp.headers.getlist('Set-Cookie')
+    session_cookie = next((c for c in cookies if 'session=' in c), None)
+    assert session_cookie is not None
+    assert 'HttpOnly' in session_cookie
+    assert 'SameSite=Lax' in session_cookie
+
+
+def test_proxy_fix_respects_x_forwarded_for(client, caplog):
+    """ProxyFix корректно извлекает реальный IP из X-Forwarded-For для логов."""
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        client.get('/', headers={'X-Forwarded-For': '198.51.100.42'})
+
+    recs = [r for r in caplog.records if r.name == 'vibenet' and r.levelno == logging.INFO]
+    assert recs, 'ожидалась access-запись'
+    # IP подставляется _IpFilter в поле record.ip
+    assert recs[0].ip == '198.51.100.42'
+
+
+# ---------------------------------------------------------------------------
+# 14. Блокировка пользователей
+# ---------------------------------------------------------------------------
+
+def test_block_user_flow_and_restrictions(client):
+    """Блокировка разрывает дружбу, блокирует ЛС, комменты и скрывает ленту."""
+    # 1. Иван и Мария становятся друзьями
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/friend/ivan', data={'csrf_token': token})
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/friend/maria/accept', data={'csrf_token': token})
+
+    # Проверяем, что в ленте Ивана есть пост Марии
+    feed_html = client.get('/').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in feed_html
+
+    # 2. Иван блокирует Марию -> дружба разрывается
+    resp = client.post('/block/maria', data={'csrf_token': token}, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Вы заблокировали этого пользователя' in resp.get_data(as_text=True)
+
+    conn = db.connect_db()
+    friendship = conn.execute(
+        'SELECT 1 FROM friendships WHERE requester_id = 1 AND addressee_id = 2'
+    ).fetchone()
+    conn.close()
+    assert friendship is None
+
+    # Пост Марии исчез из ленты Ивана
+    assert 'Сделала редизайн логотипа' not in client.get('/').get_data(as_text=True)
+
+    # 3. Мария пытается взаимодействовать с Иваном
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+
+    # Профиль Ивана для Марии ограничен
+    maria_view_ivan = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Пользователь ограничил доступ к своей странице' in maria_view_ivan
+
+    # Заявка в друзья -> 403
+    assert client.post('/friend/ivan', data={'csrf_token': token}).status_code == 403
+
+    # Личное сообщение -> 403
+    assert client.post('/messages/ivan', data={'content': 'Привет', 'csrf_token': token}).status_code == 403
+
+    # Комментарий к посту Ивана (пост 1) -> 403
+    assert client.post('/post/1/comments', data={'content': 'Спам', 'csrf_token': token}).status_code == 403
+
+    # 4. Иван разблокирует Марию
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token}, follow_redirects=True)
+
+    # Мария снова видит профиль Ивана и может написать
+    login(client, 'maria', 'maria123')
+    assert 'Пользователь ограничил доступ' not in client.get('/profile/ivan').get_data(as_text=True)
+
+
+def test_cannot_block_self(client):
+    """Попытка заблокировать самого себя отбивается 403."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    assert client.post('/block/ivan', data={'csrf_token': token}).status_code == 403

@@ -43,6 +43,7 @@ import db
 _COUNT_TABLES = (
     'users', 'posts', 'comments', 'likes',
     'messages', 'friendships', 'notifications',
+    'user_blocks',
 )
 
 # Папка для бэкапов по умолчанию — рядом со скриптом. Перекрывается через

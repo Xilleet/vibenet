@@ -53,6 +53,11 @@
              а hx-trigger="every 3s" подтягивает новые сообщения от собеседника. -->
         {% include '_messages_thread.html' %}
 
+        {% if is_chat_blocked %}
+        <div class="p-3 border-t border-gray-100 text-center text-xs text-red-500 bg-red-50/50">
+            Общение невозможно: один из собеседников ограничен в доступе.
+        </div>
+        {% else %}
         <form hx-post="{{ url_for('chat', username=partner.username) }}"
               hx-target="#chat-thread"
               hx-swap="outerHTML"
@@ -86,6 +91,7 @@
                 </button>
             </div>
         </form>
+        {% endif %}
         {% else %}
         <div class="flex-1 flex items-center justify-center p-6 text-center text-sm text-gray-400">
             Выберите диалог слева или откройте профиль человека, чтобы написать ему.

@@ -88,9 +88,12 @@ def setup_logging(app):
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
         handler.close()
+    for flt in list(logger.filters):
+        logger.removeFilter(flt)
 
     formatter = logging.Formatter(_FORMAT, _DATEFMT)
     ip_filter = _IpFilter()
+    logger.addFilter(ip_filter)
 
     if app.config.get('LOG_TO_STDOUT', True):
         stream = logging.StreamHandler(sys.stdout)

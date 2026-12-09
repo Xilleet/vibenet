@@ -34,6 +34,8 @@
                         Редактировать профиль
                     </a>
                     {% else %}
+                    {% if not is_blocking_me %}
+                    {% if not am_blocking %}
                     {% with f_user=user, f_state=friend_state %}
                     {% include '_friend_button.html' %}
                     {% endwith %}
@@ -42,6 +44,26 @@
                        class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
                         Написать сообщение
                     </a>
+                    {% endif %}
+                    {% endif %}
+                    {% if current_user %}
+                    <form action="{{ url_for('toggle_block', username=user.username) }}" method="post" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        {% if am_blocking %}
+                        <button type="submit"
+                                class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
+                            Разблокировать
+                        </button>
+                        {% else %}
+                        <button type="submit"
+                                title="Заблокировать"
+                                onclick="return confirm('Заблокировать пользователя? Дружба будет разорвана, а сообщения и комментарии заблокированы.');"
+                                class="bg-gray-100 hover:bg-red-50 hover:text-red-600 text-gray-500 text-xs font-medium px-2.5 py-1.5 rounded-lg transition">
+                            Заблокировать
+                        </button>
+                        {% endif %}
+                    </form>
+                    {% endif %}
                     {% endif %}
                     {% endif %}
                 </div>
@@ -71,6 +93,16 @@
         </div>
     </section>
 
+    {% if is_blocking_me %}
+    <section class="bg-white rounded-xl shadow-sm p-8 text-center text-gray-500">
+        <p class="font-medium text-sm">Пользователь ограничил доступ к своей странице.</p>
+    </section>
+    {% elif am_blocking %}
+    <section class="bg-white rounded-xl shadow-sm p-8 text-center text-gray-500">
+        <p class="font-medium text-sm">Вы заблокировали этого пользователя.</p>
+        <p class="text-xs text-gray-400 mt-1">Публикации и взаимодействие скрыты.</p>
+    </section>
+    {% else %}
     <!-- Стена пользователя -->
     {% if current_user and current_user['username'] == user.username %}
     {% with post_placeholder='Написать на стене...', post_next='profile' %}
@@ -106,5 +138,6 @@
         </nav>
         {% endif %}
     </div>
+    {% endif %}
 </div>
 {% endblock %}

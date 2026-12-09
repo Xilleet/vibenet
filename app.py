@@ -42,6 +42,7 @@ from flask import (
     url_for,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import logging_config
@@ -77,6 +78,22 @@ app = Flask(__name__)
 # Сначала читаем переменную окружения SECRET_KEY, иначе — dev-значение.
 # Для прода: python -c "import secrets; print(secrets.token_hex(32))"
 app.secret_key = os.environ.get('SECRET_KEY', 'vibenet-dev-secret-change-this-in-production')
+
+# Безопасность сессионных cookie:
+# HttpOnly защищает от XSS (JS не может прочитать cookie сессии).
+# SameSite='Lax' защищает от CSRF при межсайтовых переходах.
+# Secure запрещает передачу cookie по открытому HTTP (включается для прода/туннеля).
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get(
+    'SESSION_COOKIE_SECURE', 'false'
+).lower() in ('1', 'true', 'yes')
+
+# Поддержка Reverse Proxy / Cloudflare Tunnel:
+# Заставляет WSGI доверять заголовкам X-Forwarded-For и X-Forwarded-Proto (1 хоп).
+# Благодаря этому request.remote_addr видит настоящий IP клиента (для rate limit и логов),
+# а request.is_secure корректно определяет HTTPS за туннелем.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # Потолок тела ЛЮБОГО запроса (не только файлов): Werkzeug сравнивает
 # Content-Length и отбивает лишнее кодом 413 ещё ДО того, как данные
@@ -154,6 +171,29 @@ def current_user():
     g.current_user = user
     return user
 
+def is_blocked(conn, user_a_id, user_b_id):
+    """Проверяет взаимную или одностороннюю блокировку между двумя пользователями."""
+    if not user_a_id or not user_b_id or user_a_id == user_b_id:
+        return False
+    row = conn.execute('''
+        SELECT 1 FROM user_blocks
+        WHERE (blocker_id = ? AND blocked_id = ?)
+           OR (blocker_id = ? AND blocked_id = ?)
+        LIMIT 1
+    ''', (user_a_id, user_b_id, user_b_id, user_a_id)).fetchone()
+    return row is not None
+
+
+def is_blocked_by(conn, blocker_id, blocked_id):
+    """Проверяет, заблокировал ли blocker_id пользователя blocked_id."""
+    if not blocker_id or not blocked_id or blocker_id == blocked_id:
+        return False
+    row = conn.execute('''
+        SELECT 1 FROM user_blocks
+        WHERE blocker_id = ? AND blocked_id = ?
+        LIMIT 1
+    ''', (blocker_id, blocked_id)).fetchone()
+    return row is not None
 
 def friendship_state(conn, viewer_id, other_id):
     """Состояние дружбы между двумя людьми — ОДНИМ запросом в обе стороны.
@@ -480,19 +520,31 @@ def feed():
     if not viewer or tab != 'friends':
         tab = 'all'
 
+    block_sql = ''
+    block_params = ()
+    if viewer_id:
+        block_sql = '''
+            AND posts.user_id NOT IN (
+                SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+                UNION
+                SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+            )
+        '''
+        block_params = (viewer_id, viewer_id)
+
     if tab == 'friends':
-        where_sql = '''
-            WHERE posts.user_id = ?
+        where_sql = f'''
+            WHERE (posts.user_id = ?
                OR posts.user_id IN (
                    SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END
                    FROM friendships
                    WHERE status = 'accepted' AND (requester_id = ? OR addressee_id = ?)
-               )
+               )) {block_sql}
         '''
-        filter_params = (viewer_id, viewer_id, viewer_id, viewer_id)
+        filter_params = (viewer_id, viewer_id, viewer_id, viewer_id, *block_params)
     else:
-        where_sql = ''
-        filter_params = ()
+        where_sql = f'WHERE 1=1 {block_sql}' if block_sql else ''
+        filter_params = block_params
 
     conn = get_db()
     total = conn.execute(
@@ -820,6 +872,8 @@ def toggle_like(post_id):
     ).fetchone()
     if not post:
         abort(404)
+    if is_blocked(conn, user['id'], post['user_id']):
+        abort(403)
 
     already_liked = conn.execute(
         'SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?',
@@ -999,6 +1053,8 @@ def post_comments(post_id):
             # Анониму форма не показывается (ссылка на /login),
             # но и прямой запрос не должен падать:
             return redirect(url_for('login'))
+        if is_blocked(conn, user['id'], post['user_id']):
+            abort(403)
 
         content = request.form.get('content', '').strip()
         if len(content) > COMMENTS_MAX_LEN:
@@ -1430,6 +1486,8 @@ def friend_toggle(username):
         abort(404)
     if target['id'] == user['id']:
         abort(403)  # сам с собой уже дружен; в БД это бережёт CHECK
+    if is_blocked(conn, user['id'], target['id']):
+        abort(403)
 
     state = friendship_state(conn, user['id'], target['id'])
     if state == 'none':
@@ -1478,6 +1536,8 @@ def friend_accept(username):
     if not target:
         abort(404)
     if target['id'] == user['id']:
+        abort(403)
+    if is_blocked(conn, user['id'], target['id']):
         abort(403)
 
     cur = conn.execute(
@@ -1576,6 +1636,49 @@ def friends_list(username):
         incoming=incoming, is_owner=is_owner,
     )
 
+@app.route('/block/<username>', methods=['POST'])
+def toggle_block(username):
+    """Блокировка или разблокировка пользователя (PRG)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+    if target['id'] == user['id']:
+        abort(403)
+
+    already_blocked = is_blocked_by(conn, user['id'], target['id'])
+    if already_blocked:
+        conn.execute(
+            'DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?',
+            (user['id'], target['id'])
+        )
+    else:
+        conn.execute(
+            'INSERT INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)',
+            (user['id'], target['id'], datetime.now().isoformat(timespec='seconds'))
+        )
+        # Разрываем дружбу в обе стороны, если была
+        conn.execute('''
+            DELETE FROM friendships
+            WHERE (requester_id = ? AND addressee_id = ?)
+               OR (requester_id = ? AND addressee_id = ?)
+        ''', (user['id'], target['id'], target['id'], user['id']))
+        # Удаляем входящие/исходящие уведомления между ними
+        conn.execute('''
+            DELETE FROM notifications
+            WHERE (user_id = ? AND actor_id = ?)
+               OR (user_id = ? AND actor_id = ?)
+        ''', (user['id'], target['id'], target['id'], user['id']))
+
+    conn.commit()
+    return redirect(url_for('profile', username=username))
+
 
 @app.route('/profile/<username>')
 def profile(username):
@@ -1596,32 +1699,35 @@ def profile(username):
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
 
-    # как в ленте: like_count, liked и comment_count для каждого поста стены
     viewer_id = current_user()['id'] if current_user() else 0
 
-    posts = conn.execute('''
-        SELECT posts.*, users.username, users.full_name, users.avatar_path,
-               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
-               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
-               EXISTS (
-                   SELECT 1 FROM likes
-                   WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked,
-               EXISTS (
-                   SELECT 1 FROM saved_posts
-                   WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
-               ) AS saved
-        FROM posts
-        JOIN users ON posts.user_id = users.id
-        WHERE posts.user_id = ?
-        ORDER BY (posts.id = ?) DESC, posts.created_at DESC, posts.id DESC
-        LIMIT ? OFFSET ?
-    ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
+    am_blocking = is_blocked_by(conn, viewer_id, user['id'])
+    is_blocking_me = is_blocked_by(conn, user['id'], viewer_id)
 
-    # Друзья: счётчик показываем всем, состояние — для кнопки на чужом
-    # профиле (сам partial по состоянию решает, что рисовать; анониму
-    # он покажет ссылку на вход). viewer_id = 0 у анонима — SELECT
-    # не найдёт строк, состояние честно 'none'.
+    # Если кто-то заблокирован, посты стены не загружаем
+    if am_blocking or is_blocking_me:
+        posts = []
+        total_pages = 1
+    else:
+        posts = conn.execute('''
+            SELECT posts.*, users.username, users.full_name, users.avatar_path,
+                   (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+                   (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+                   EXISTS (
+                       SELECT 1 FROM likes
+                       WHERE likes.post_id = posts.id AND likes.user_id = ?
+                   ) AS liked,
+                   EXISTS (
+                       SELECT 1 FROM saved_posts
+                       WHERE saved_posts.post_id = posts.id AND saved_posts.user_id = ?
+                   ) AS saved
+            FROM posts
+            JOIN users ON posts.user_id = users.id
+            WHERE posts.user_id = ?
+            ORDER BY (posts.id = ?) DESC, posts.created_at DESC, posts.id DESC
+            LIMIT ? OFFSET ?
+        ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
+
     friends_count = conn.execute('''
         SELECT COUNT(*) FROM friendships
         WHERE status = 'accepted'
@@ -1635,6 +1741,8 @@ def profile(username):
         friend_state=friendship_state(conn, viewer_id, user['id']),
         on_profile_wall=True,
         pinned_post_id=user['pinned_post_id'],
+        am_blocking=am_blocking,
+        is_blocking_me=is_blocking_me,
     )
 
 # ---------------------------------------------------------------------------
@@ -1783,7 +1891,11 @@ def chat(username):
     if partner['id'] == user['id']:
         return redirect(url_for('messages_inbox'))
 
+    is_chat_blocked = is_blocked(conn, user['id'], partner['id'])
+
     if request.method == 'POST':
+        if is_chat_blocked:
+            abort(403)
         content = request.form.get('content', '').strip()
         reply_to_id = request.form.get('reply_to_id', type=int)
 
@@ -1837,7 +1949,8 @@ def chat(username):
 
     dialogs = _get_dialogs(conn, user['id'])
     return render_template(
-        'messages.html', dialogs=dialogs, partner=partner, thread=thread
+        'messages.html', dialogs=dialogs, partner=partner, thread=thread,
+        is_chat_blocked=is_chat_blocked,
     )
 
 
