@@ -413,5 +413,36 @@
         </a>
     </nav>
     {% endif %}
+
+    {% if current_user %}
+    <!-- Глобальный просмотрщик фото (HTMX заливает в #global-viewer-content
+         фрагмент /post/<id>/viewer — см. _post_viewer.html).
+         Живёт в base.html, чтобы он был доступен везде, где показываются фото:
+         лента, стена профиля, закладки, поиск. Клик по backdrop закрывает. -->
+    <dialog id="global-viewer"
+            class="backdrop:bg-black/90 bg-transparent p-0 w-[95vw] max-w-5xl m-auto focus:outline-none"
+            hx-on:click="if(event.target === this) this.close()">
+        <div id="global-viewer-content"><!-- HTMX подгружает сюда _post_viewer.html --></div>
+    </dialog>
+    <script>
+        // Клавиатура просмотрщика: стрелки влево/вправо листают фото автора,
+        // Esc закрывает (Esc у dialog и так сработает, но дублируем для
+        // надёжности). Кнопки навигации ищем по title внутри #viewer-root —
+        // это та же разметка, что рендерит _post_viewer.html.
+        document.addEventListener('keydown', function (e) {
+            const dlg = document.getElementById('global-viewer');
+            if (!dlg || !dlg.open) return;
+            const root = dlg.querySelector('#viewer-root');
+            if (!root) return;
+            if (e.key === 'ArrowLeft') {
+                const b = root.querySelector('button[title^="Предыдущее"]');
+                if (b) { e.preventDefault(); b.click(); }
+            } else if (e.key === 'ArrowRight') {
+                const b = root.querySelector('button[title^="Следующее"]');
+                if (b) { e.preventDefault(); b.click(); }
+            }
+        });
+    </script>
+    {% endif %}
 </body>
 </html>

@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% from '_back_button.html' import back_button %}
+
+{% block title %}Фотографии · {{ p_user.full_name }} · VibeNet{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+    <div>{{ back_button(url_for('profile', username=p_user.username)) }}</div>
+
+    <section class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-4 flex items-center justify-between gap-3">
+        <div>
+            <h1 class="text-xl font-bold">Фотографии</h1>
+            <p id="photos-page-count" class="text-xs text-gray-500 mt-0.5">
+                {{ photos|length }} {{ photos|length|plural('фотография', 'фотографии', 'фотографий') }}
+            </p>
+        </div>
+        {% if is_owner %}
+        <button type="button"
+                onclick="document.getElementById('upload-photo-dialog').showModal()"
+                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3.5 py-2 rounded-xl transition shadow-sm">
+            + Загрузить фото
+        </button>
+        {% endif %}
+    </section>
+
+    {% if is_blocking_me %}
+    <section class="bg-white rounded-2xl shadow-sm p-8 text-center text-gray-500 border border-gray-200/80">
+        <p class="font-medium text-sm">Пользователь ограничил доступ к своей странице.</p>
+    </section>
+    {% elif am_blocking %}
+    <section class="bg-white rounded-2xl shadow-sm p-8 text-center text-gray-500 border border-gray-200/80">
+        <p class="font-medium text-sm">Вы заблокировали этого пользователя.</p>
+    </section>
+    {% else %}
+        {% include '_photos_gallery.html' %}
+    {% endif %}
+</div>
+
+{% if is_owner %}
+    {% with upload_user=p_user, upload_from='gallery' %}
+        {% include '_upload_photo_dialog.html' %}
+    {% endwith %}
+{% endif %}
+{% endblock %}

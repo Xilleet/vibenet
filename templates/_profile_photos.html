@@ -1,0 +1,49 @@
+{% set is_owner = current_user and current_user['username'] == user.username %}
+{% if not is_blocking_me and not am_blocking and (recent_photos or is_owner) %}
+<section id="profile-photos-card"
+         {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+         class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-3.5">
+    <div class="flex items-center justify-between text-xs font-bold text-gray-900 mb-2.5 px-0.5">
+        <a href="{{ url_for('photos_list', username=user.username) }}"
+           class="hover:text-[#0077FF] transition">
+            Фотографии <span class="text-gray-400 font-normal">· {{ photos_count }}</span>
+        </a>
+        <div class="flex items-center gap-3 font-medium">
+            {% if is_owner %}
+            <button type="button"
+                    onclick="document.getElementById('upload-photo-dialog').showModal()"
+                    class="text-[11px] text-[#0077FF] hover:underline">
+                + Загрузить
+            </button>
+            {% endif %}
+            {% if photos_count > 0 %}
+            <a href="{{ url_for('photos_list', username=user.username) }}"
+               class="text-[11px] text-gray-400 hover:underline font-normal">
+                все
+            </a>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if recent_photos %}
+    <div class="grid grid-cols-4 gap-2">
+        {% for p in recent_photos %}
+        <div class="relative group">
+            <button type="button"
+                    hx-get="{{ url_for('post_viewer', post_id=p.id) }}"
+                    hx-target="#global-viewer-content"
+                    hx-swap="innerHTML"
+                    hx-on::after-request="if (event.detail.successful) { const dlg = document.getElementById('global-viewer'); if (!dlg.open) dlg.showModal(); }"
+                    class="w-full aspect-square rounded-xl overflow-hidden border border-gray-100 block cursor-pointer hover:opacity-90 transition">
+                <img src="{{ url_for('static', filename=p.image_path) }}" alt="" class="w-full h-full object-cover">
+            </button>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p class="text-[11px] text-gray-400 text-center py-3">
+        Фотографий пока нет — загрузите первую.
+    </p>
+    {% endif %}
+</section>
+{% endif %}

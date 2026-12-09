@@ -1046,3 +1046,58 @@ def test_cannot_block_self(client):
     login(client, 'ivan', 'ivan123')
     token = csrf(client)
     assert client.post('/block/ivan', data={'csrf_token': token}).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 15. Профиль: статус и классический макет
+# ---------------------------------------------------------------------------
+
+def test_profile_status_inline_edit_and_permissions(client):
+    """Редактирование своего статуса через HTMX, чужой менять нельзя (403)."""
+    # Мария пытается изменить статус Ивана -> 403
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/status', data={
+        'status': 'Взлом статуса', 'csrf_token': token,
+    })
+    assert resp.status_code == 403
+
+    # Иван меняет свой статус -> 200, статус виден на профиле
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/status', data={
+        'status': 'Кожу на VibeNet прямо сейчас!', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert 'Кожу на VibeNet прямо сейчас!' in resp.get_data(as_text=True)
+
+    profile_html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Кожу на VibeNet прямо сейчас!' in profile_html
+
+
+# ---------------------------------------------------------------------------
+# 16. Форма аватара (rect/circle/squircle) и миниатюры
+# ---------------------------------------------------------------------------
+
+def test_avatar_shape_and_thumbnail_upload(client):
+    """Загрузка аватара с формой rect (портрет 3:4) и сохранение миниатюры."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    resp = client.post('/profile/ivan/avatar', data={
+        'avatar': (make_png(), 'main.png'),
+        'avatar_thumb': (make_png(), 'thumb.png'),
+        'avatar_shape': 'rect',
+        'csrf_token': token,
+    }, content_type='multipart/form-data')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'aspect-[3/4]' in html
+
+    conn = db.connect_db()
+    user = conn.execute('SELECT avatar_shape, avatar_thumb_path FROM users WHERE username = "ivan"').fetchone()
+    conn.close()
+
+    assert user['avatar_shape'] == 'rect'
+    assert user['avatar_thumb_path'] is not None
+    assert user['avatar_thumb_path'].endswith('_thumb.jpg')

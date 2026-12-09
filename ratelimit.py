@@ -69,6 +69,7 @@ ENDPOINT_GROUPS = {
     'friend_accept': 'write',
     'friend_decline': 'write',
     'toggle_block': 'write',
+    'profile_status': 'write',
     'chat': 'messages',
 }
 

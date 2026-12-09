@@ -1,0 +1,106 @@
+{# Просмотрщик фото: левая панель — картинка со стрелками листания,
+   правая — мета поста (автор, дата, ссылка на пост) и ветка комментариев.
+
+   Подгружается HTMX в #global-viewer-content (см. base.html) при клике по
+   фото из фотоленты профиля или из карточки поста в ленте/закладках/поиске.
+
+   Важно: post_id передаётся в _post_comments.html через {% with %} — без
+   него ветка комментариев падает на url_for('post_comments', post_id=post_id)
+   с UndefinedError (главный баг старой версии). #}
+<div id="viewer-root" class="flex flex-col md:flex-row w-full h-[85vh] bg-white dark:bg-[#161b22] rounded-2xl overflow-hidden shadow-2xl">
+    <!-- Левая часть: Картинка + навигация по фотоленте автора -->
+    <div class="relative flex-[2] bg-black flex items-center justify-center min-h-[300px] select-none">
+        <img src="{{ url_for('static', filename=post.image_path) }}"
+             alt="Фото из поста {{ post.id }}"
+             class="max-w-full max-h-full object-contain">
+
+        {# Стрелка «назад» к более новому фото (как в ВК — слева) #}
+        {% if prev_post_id is not none %}
+        <button type="button"
+                hx-get="{{ url_for('post_viewer', post_id=prev_post_id) }}"
+                hx-target="#global-viewer-content"
+                hx-swap="innerHTML"
+                title="Предыдущее фото"
+                class="absolute left-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-black/40 hover:bg-black/70 text-white text-2xl leading-none flex items-center justify-center transition">
+            &lsaquo;
+        </button>
+        {% endif %}
+        {# Стрелка «вперёд» к более старому фото (справа) #}
+        {% if next_post_id is not none %}
+        <button type="button"
+                hx-get="{{ url_for('post_viewer', post_id=next_post_id) }}"
+                hx-target="#global-viewer-content"
+                hx-swap="innerHTML"
+                title="Следующее фото"
+                class="absolute right-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-black/40 hover:bg-black/70 text-white text-2xl leading-none flex items-center justify-center transition">
+            &rsaquo;
+        </button>
+        {% endif %}
+
+        {# Счётчик позиции в фотоленте автора: «3 / 12» #}
+        <span class="absolute bottom-3 left-1/2 -translate-x-1/2 text-xs text-white/80 bg-black/45 px-2.5 py-1 rounded-full whitespace-nowrap">
+            {{ photo_index + 1 }} / {{ photos_total }}
+        </span>
+
+        <!-- Кнопка закрытия -->
+        <button type="button"
+                onclick="document.getElementById('global-viewer').close()"
+                title="Закрыть (Esc)"
+                class="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/40 hover:bg-black/70 text-white flex items-center justify-center text-lg leading-none transition">
+            &times;
+        </button>
+    </div>
+
+    <!-- Правая часть: Мета поста + комментарии -->
+    <div class="w-full md:w-80 flex flex-col bg-white dark:bg-[#161b22] min-h-0">
+        <div class="p-4 border-b dark:border-gray-800 flex items-center gap-3">
+            {% with av_user=post, av_size='w-9 h-9 text-xs', is_profile_card=false %}
+            {% include '_avatar.html' %}
+            {% endwith %}
+            <div class="min-w-0">
+                <a href="{{ url_for('profile', username=post.username) }}"
+                   class="text-sm font-bold text-gray-900 dark:text-gray-100 hover:text-[#0077FF] truncate block">
+                    {{ post.full_name }}
+                </a>
+                <div class="text-[11px] text-gray-400">
+                    {{ post.created_at | short_dt }}
+                </div>
+            </div>
+        </div>
+
+        {# Ссылка «открыть пост» + удаление фото (владельцу) #}
+        <div class="px-4 py-2 flex items-center justify-between gap-2 border-b dark:border-gray-800">
+            <a href="{{ url_for('post_detail', post_id=post.id) }}"
+               class="text-[11px] text-[#0077FF] hover:underline">
+                Открыть пост &rarr;
+            </a>
+            {% if current_user and current_user['id'] == post.user_id %}
+            <form hx-post="{{ url_for('delete_photo', post_id=post.id) }}"
+                  hx-confirm="Удалить это фото?"
+                  class="inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit"
+                        class="text-[11px] text-gray-400 hover:text-red-600 transition">
+                    Удалить фото
+                </button>
+            </form>
+            {% endif %}
+        </div>
+
+        {% if post.content and post.content.strip() %}
+        <div class="px-4 py-3 border-b dark:border-gray-800">
+            <p class="text-sm text-gray-700 dark:text-gray-300 whitespace-pre-wrap">{{ post.content }}</p>
+        </div>
+        {% endif %}
+
+        {# Ветка комментариев. post_id передаётся явно — без него
+           _post_comments.html не соберёт url_for('post_comments', ...). #}
+        <div class="p-4 flex-1 overflow-y-auto min-h-0">
+            <div id="comments-{{ post.id }}">
+                {% with post_id=post.id, comments=comments, post_owner_id=post_owner_id %}
+                {% include '_post_comments.html' %}
+                {% endwith %}
+            </div>
+        </div>
+    </div>
+</div>

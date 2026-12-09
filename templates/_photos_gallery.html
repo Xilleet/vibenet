@@ -1,0 +1,22 @@
+<div id="photos-gallery-wrap">
+    {% if photos %}
+    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+        {% for p in photos %}
+        <div id="photo-tile-{{ p.id }}" class="relative group">
+            <button type="button"
+                    hx-get="{{ url_for('post_viewer', post_id=p.id) }}"
+                    hx-target="#global-viewer-content"
+                    hx-swap="innerHTML"
+                    hx-on::after-request="if (event.detail.successful) { const dlg = document.getElementById('global-viewer'); if (!dlg.open) dlg.showModal(); }"
+                    class="w-full aspect-square rounded-xl overflow-hidden border border-gray-100 block cursor-pointer hover:opacity-90 transition bg-gray-100">
+                <img src="{{ url_for('static', filename=p.image_path) }}" alt="" class="w-full h-full object-cover">
+            </button>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <section class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-8 text-center">
+        <p class="text-sm text-gray-500">Фотографий пока нет.</p>
+    </section>
+    {% endif %}
+</div>

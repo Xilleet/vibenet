@@ -4,140 +4,605 @@
 
 {% block content %}
 <div class="space-y-4">
-    <!-- Шапка профиля: градиент + аватар + кнопки справа, весь текст на белом фоне -->
-    <section class="bg-white rounded-xl shadow-sm overflow-hidden border border-gray-200/70">
+    <!-- Верхняя обложка профиля (компактная, стильная) -->
+    <section class="bg-white rounded-2xl shadow-sm overflow-hidden border border-gray-200/70">
         {% include '_profile_cover.html' %}
-        <div class="px-5 pb-5">
-            <div class="relative z-10 -mt-10 flex flex-wrap items-end justify-between gap-3">
-                {% with av_user=user, av_size='w-20 h-20 text-2xl font-semibold ring-4 ring-white shadow-sm', av_id='avatar-' ~ user.username %}
-                {% include '_avatar.html' %}
-                {% endwith %}
+    </section>
 
-                <div class="flex flex-wrap items-end justify-end gap-2 pt-2">
+    <!-- Сетка профиля: Колонка 2 (слева ~230px) и Колонка 3 (справа 1fr) -->
+    <div class="grid grid-cols-1 md:grid-cols-[230px_1fr] gap-4 items-start">
+
+        <!-- =========================================================
+             КОЛОНКА 2: Аватар, кнопки действий, виджет Друзья, закладки
+             ========================================================= -->
+        <aside class="w-full md:w-[230px] min-w-0 shrink-0 space-y-3">
+            <!-- Карточка аватара и кнопок действий -->
+            <div class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-3.5 space-y-3 overflow-hidden">
+                {% set shape = user.avatar_shape or 'squircle' %}
+                <div class="w-full max-w-[200px] mx-auto">
+                    {% with av_user=user,
+                            av_size='w-full ' ~ ('aspect-[3/4]' if shape == 'rect' else 'aspect-square') ~ ' ' ~ ('rounded-full' if shape == 'circle' else 'rounded-2xl') ~ ' text-5xl font-bold ring-4 ring-white dark:ring-[#161b22] shadow-sm',
+                            av_id='avatar-' ~ user.username,
+                            is_profile_card=true %}
+                    {% include '_avatar.html' %}
+                    {% endwith %}
+                </div>
+
+                <!-- Кнопки действий -->
+                <div class="space-y-1.5 pt-1">
                     {% if current_user and current_user['username'] == user.username %}
-                    <!-- Автозагрузка сразу после выбора файла: нет уродливого "Файл не выбран" -->
-                    <form hx-post="{{ url_for('upload_avatar', username=user.username) }}"
-                          hx-encoding="multipart/form-data"
-                          hx-target="#avatar-{{ user.username }}"
-                          hx-swap="outerHTML settle:150ms"
-                          hx-trigger="change">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                        <label class="inline-block cursor-pointer bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
-                            Сменить фото
-                            <input type="file" name="avatar"
-                                   accept="image/png,image/jpeg,image/gif,image/webp"
-                                   class="sr-only">
-                        </label>
-                    </form>
+                    <label class="w-full inline-flex items-center justify-center cursor-pointer bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-2 rounded-xl transition select-none">
+                        Сменить фото
+                        <input type="file" id="avatar-file-input"
+                               accept="image/png,image/jpeg,image/gif,image/webp"
+                               class="sr-only"
+                               onchange="handleAvatarFileSelect(this)">
+                    </label>
                     <a href="{{ url_for('profile_edit', username=user.username) }}"
-                       class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
-                        Редактировать профиль
+                       class="w-full inline-flex items-center justify-center bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-2 rounded-xl transition">
+                        Редактировать
                     </a>
                     {% else %}
-                    {% if not is_blocking_me %}
-                    {% if not am_blocking %}
-                    {% with f_user=user, f_state=friend_state %}
-                    {% include '_friend_button.html' %}
-                    {% endwith %}
-                    {% if current_user %}
-                    <a href="{{ url_for('chat', username=user.username) }}"
-                       class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
-                        Написать сообщение
-                    </a>
-                    {% endif %}
-                    {% endif %}
-                    {% if current_user %}
-                    <form action="{{ url_for('toggle_block', username=user.username) }}" method="post" class="inline">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                        {% if am_blocking %}
-                        <button type="submit"
-                                class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
-                            Разблокировать
-                        </button>
-                        {% else %}
-                        <button type="submit"
-                                title="Заблокировать"
-                                onclick="return confirm('Заблокировать пользователя? Дружба будет разорвана, а сообщения и комментарии заблокированы.');"
-                                class="bg-gray-100 hover:bg-red-50 hover:text-red-600 text-gray-500 text-xs font-medium px-2.5 py-1.5 rounded-lg transition">
-                            Заблокировать
-                        </button>
+                        {% if not is_blocking_me %}
+                            {% if not am_blocking %}
+                            <div class="w-full">
+                                {% with f_user=user, f_state=friend_state %}
+                                {% include '_friend_button.html' %}
+                                {% endwith %}
+                            </div>
+                            {% if current_user %}
+                            <a href="{{ url_for('chat', username=user.username) }}"
+                               class="w-full inline-flex items-center justify-center bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-2 rounded-xl transition shadow-sm">
+                                Написать сообщение
+                            </a>
+                            {% endif %}
+                            {% endif %}
+
+                            {% if current_user %}
+                            <form action="{{ url_for('toggle_block', username=user.username) }}" method="post" class="block pt-1">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                {% if am_blocking %}
+                                <button type="submit"
+                                        class="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-xl transition">
+                                    Разблокировать
+                                </button>
+                                {% else %}
+                                <button type="submit"
+                                        onclick="return confirm('Заблокировать пользователя?');"
+                                        class="w-full text-center text-xs text-gray-400 hover:text-red-600 hover:underline py-1 transition">
+                                    Заблокировать
+                                </button>
+                                {% endif %}
+                            </form>
+                            {% endif %}
                         {% endif %}
-                    </form>
-                    {% endif %}
-                    {% endif %}
                     {% endif %}
                 </div>
             </div>
 
-            <div class="mt-3">
-                <h1 class="text-xl font-bold text-gray-900">{{ user.full_name }}</h1>
-                <p class="text-xs text-gray-500 mt-0.5">@{{ user.username }} · на VibeNet с {{ user.created_at[:10] }}</p>
-            </div>
+            <!-- Виджет «Друзья» (классическая сетка 3x2 аватарок) -->
+            {% if not is_blocking_me and not am_blocking %}
+            <div class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-3.5">
+                <div class="flex items-center justify-between pb-2 mb-2 border-b border-gray-100">
+                    <a id="profile-friends-count"
+                       href="{{ url_for('friends_list', username=user.username) }}"
+                       class="text-xs font-bold text-gray-900 hover:text-[#0077FF] transition">
+                        Друзья <span class="text-gray-400 font-normal">· {{ friends_count }}</span>
+                    </a>
+                    <a href="{{ url_for('friends_list', username=user.username) }}" class="text-[11px] text-gray-400 hover:underline">все</a>
+                </div>
 
-            {% if user.bio %}
-            <p class="mt-3 text-sm text-gray-700 whitespace-pre-wrap leading-relaxed">{{ user.bio }}</p>
-            {% endif %}
-
-            <div class="mt-3 pt-3 border-t border-gray-100 flex items-center gap-4 text-xs text-gray-500">
-                <a id="profile-friends-count"
-                   href="{{ url_for('friends_list', username=user.username) }}"
-                   class="hover:text-[#0077FF] hover:underline font-medium text-gray-700">
-                    {{ friends_count }} {{ friends_count|plural('друг', 'друга', 'друзей') }}
-                </a>
-                <span>{{ posts|length }} {{ posts|length|plural('запись', 'записи', 'записей') }} на странице</span>
-                {% if current_user and current_user['username'] == user.username %}
-                <a href="{{ url_for('saved_posts_list') }}"
-                class="hover:text-[#0077FF] hover:underline ml-auto">Сохранённое &rarr;</a>
+                {% if friends_preview %}
+                <div class="grid grid-cols-3 gap-2 text-center">
+                    {% for f in friends_preview %}
+                    <a href="{{ url_for('profile', username=f.username) }}" class="group block">
+                        <div class="mx-auto w-12 h-12 rounded-xl overflow-hidden bg-[#0077FF] text-white flex items-center justify-center font-bold text-sm shadow-sm group-hover:opacity-90 transition">
+                            {% if f.avatar_path %}
+                            <img src="{{ url_for('static', filename=f.avatar_path) }}" alt="{{ f.full_name }}" class="w-full h-full object-cover">
+                            {% else %}
+                            {{ f.full_name[0] }}
+                            {% endif %}
+                        </div>
+                        <span class="block text-[11px] text-gray-600 truncate mt-1 group-hover:text-[#0077FF] leading-tight">
+                            {{ f.full_name.split()[0] }}
+                        </span>
+                    </a>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-[11px] text-gray-400 text-center py-2">Список друзей пуст</p>
                 {% endif %}
             </div>
-        </div>
-    </section>
 
-    {% if is_blocking_me %}
-    <section class="bg-white rounded-xl shadow-sm p-8 text-center text-gray-500">
-        <p class="font-medium text-sm">Пользователь ограничил доступ к своей странице.</p>
-    </section>
-    {% elif am_blocking %}
-    <section class="bg-white rounded-xl shadow-sm p-8 text-center text-gray-500">
-        <p class="font-medium text-sm">Вы заблокировали этого пользователя.</p>
-        <p class="text-xs text-gray-400 mt-1">Публикации и взаимодействие скрыты.</p>
-    </section>
-    {% else %}
-    <!-- Стена пользователя -->
-    {% if current_user and current_user['username'] == user.username %}
-    {% with post_placeholder='Написать на стене...', post_next='profile' %}
-    {% include '_post_form.html' %}
-    {% endwith %}
-    {% endif %}
+            {% if current_user and current_user['username'] == user.username %}
+            <div class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-3 text-xs">
+                <a href="{{ url_for('saved_posts_list') }}" class="flex items-center justify-between text-gray-600 hover:text-[#0077FF] transition">
+                    <span>★ Закладки</span>
+                    <span class="text-gray-400">&rarr;</span>
+                </a>
+            </div>
+            {% endif %}
+            {% endif %}
+        </aside>
 
-    <div class="space-y-4">
-        {% for post in posts %}
-        {% include '_post.html' %}
-        {% else %}
-        <section class="bg-white rounded-xl shadow-sm p-4">
-            <p class="text-sm text-gray-500 text-center py-4">На стене пока пусто.</p>
-        </section>
-        {% endfor %}
+        <!-- =========================================================
+             КОЛОНКА 3: Инфо-блок, статус, фотостатус и стена
+             ========================================================= -->
+        <main class="min-w-0 space-y-4">
+            <!-- Верхняя карточка информации -->
+            <section class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-4 sm:p-5">
+                <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                        <h1 class="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight">{{ user.full_name }}</h1>
+                        {% with p_user=user, is_owner=(current_user and current_user['username'] == user.username), edit_mode=false %}
+                        {% include '_profile_status.html' %}
+                        {% endwith %}
+                    </div>
+                    <span class="text-[11px] text-emerald-600 font-medium shrink-0 pt-1">Online</span>
+                </div>
 
-        <!-- Пагинация стены: /profile/<username>?page=N -->
-        {% if total_pages > 1 %}
-        <nav class="flex items-center justify-between bg-white rounded-xl shadow-sm px-4 py-3 text-sm">
-            {% if page > 1 %}
-            <a href="{{ url_for('profile', username=user.username, page=page-1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
-            {% else %}
-            <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">&larr; Новее</span>
+                <!-- Подробная информация (сворачиваемый спойлер в стиле ВК) -->
+                <div class="mt-4 pt-3 border-t border-gray-100 text-xs">
+                    <div class="space-y-1.5 text-gray-600">
+                        <div class="flex items-center gap-2">
+                            <span class="text-gray-400 w-28 shrink-0">День рождения:</span>
+                            <span class="text-gray-800 font-medium">не указан</span>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <span class="text-gray-400 w-28 shrink-0">Дата регистрации:</span>
+                            <span class="text-gray-800">{{ user.created_at[:10] }}</span>
+                        </div>
+                    </div>
+
+                    {% if user.bio %}
+                    <details class="mt-3 text-xs group">
+                        <summary class="cursor-pointer text-[#0077FF] hover:underline font-medium list-none select-none flex items-center gap-1">
+                            <span>Показать подробную информацию</span>
+                        </summary>
+                        <div class="mt-2.5 pt-2.5 border-t border-dashed border-gray-100 text-gray-700 whitespace-pre-wrap leading-relaxed">
+                            <div class="text-[11px] text-gray-400 mb-0.5">О себе:</div>
+                            {{ user.bio }}
+                        </div>
+                    </details>
+                    {% endif %}
+                </div>
+            </section>
+
+            <!-- Фотостатус (фотолента): сетка фото из постов автора + отдельная загрузка -->
+            {% set is_my_wall = current_user and current_user['username'] == user.username %}
+            {% if not is_blocking_me and not am_blocking and (recent_photos or is_my_wall) %}
+            <section class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-3.5">
+                <div class="flex items-center justify-between text-xs font-bold text-gray-900 mb-2.5 px-0.5">
+                    <span>Фотографии{% if recent_photos %} <span class="text-gray-400 font-normal">· {{ recent_photos|length }}</span>{% endif %}</span>
+                    {% if is_my_wall %}
+                    <label class="text-[11px] text-[#0077FF] hover:underline cursor-pointer font-medium">
+                        + Добавить фото
+                        <input type="file" name="photo"
+                               accept="image/png,image/jpeg,image/gif,image/webp"
+                               class="sr-only"
+                               onchange="uploadProfilePhoto(this)">
+                    </label>
+                    {% endif %}
+                </div>
+                {% if recent_photos %}
+                <div class="grid grid-cols-4 gap-2">
+                    {% for p in recent_photos %}
+                    <button type="button"
+                            hx-get="{{ url_for('post_viewer', post_id=p.id) }}"
+                            hx-target="#global-viewer-content"
+                            hx-swap="innerHTML"
+                            hx-on::after-request="document.getElementById('global-viewer').showModal()"
+                            class="w-full aspect-square rounded-xl overflow-hidden border border-gray-100 block cursor-pointer hover:opacity-90 transition">
+                        <img src="{{ url_for('static', filename=p.image_path) }}" alt="" class="w-full h-full object-cover">
+                    </button>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-[11px] text-gray-400 text-center py-3">Пока нет ни одного фото.</p>
+                {% endif %}
+            </section>
             {% endif %}
 
-            <span class="text-gray-500">Страница {{ page }} из {{ total_pages }}</span>
-
-            {% if page < total_pages %}
-            <a href="{{ url_for('profile', username=user.username, page=page+1) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
+            <!-- Стена профиля -->
+            {% if is_blocking_me %}
+            <section class="bg-white rounded-2xl shadow-sm p-8 text-center text-gray-500 border border-gray-200/80">
+                <p class="font-medium text-sm">Пользователь ограничил доступ к своей странице.</p>
+            </section>
+            {% elif am_blocking %}
+            <section class="bg-white rounded-2xl shadow-sm p-8 text-center text-gray-500 border border-gray-200/80">
+                <p class="font-medium text-sm">Вы заблокировали этого пользователя.</p>
+                <p class="text-xs text-gray-400 mt-1">Публикации и взаимодействие скрыты.</p>
+            </section>
             {% else %}
-            <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">Старее &rarr;</span>
+                <!-- Форма создания поста (только для владельца стены) -->
+                {% if current_user and current_user['username'] == user.username %}
+                {% with post_placeholder='Что у вас нового?', post_next='profile' %}
+                {% include '_post_form.html' %}
+                {% endwith %}
+                {% endif %}
+
+                <!-- Список постов -->
+                <div class="space-y-4">
+                    {% for post in posts %}
+                    {% include '_post.html' %}
+                    {% else %}
+                    <section class="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-6 text-center text-sm text-gray-400">
+                        На стене пока нет записей.
+                    </section>
+                    {% endfor %}
+
+                    <!-- Пагинация -->
+                    {% if total_pages > 1 %}
+                    <nav class="flex items-center justify-between bg-white rounded-2xl border border-gray-200/80 shadow-sm px-4 py-3 text-sm">
+                        {% if page > 1 %}
+                        <a href="{{ url_for('profile', username=user.username, page=page-1) }}" class="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
+                        {% else %}
+                        <span class="px-3 py-1.5 rounded-lg border border-gray-100 text-gray-300">&larr; Новее</span>
+                        {% endif %}
+
+                        <span class="text-gray-500 text-xs">Страница {{ page }} из {{ total_pages }}</span>
+
+                        {% if page < total_pages %}
+                        <a href="{{ url_for('profile', username=user.username, page=page+1) }}" class="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
+                        {% else %}
+                        <span class="px-3 py-1.5 rounded-lg border border-gray-100 text-gray-300">Старее &rarr;</span>
+                        {% endif %}
+                    </nav>
+                    {% endif %}
+                </div>
             {% endif %}
-        </nav>
-        {% endif %}
+        </main>
     </div>
-    {% endif %}
 </div>
+
+{% if current_user and current_user['username'] == user.username %}
+<!-- Модальное окно: Выбор формы аватара, кроп и миниатюра -->
+<dialog id="avatar-crop-dialog" class="backdrop:bg-black/70 bg-white dark:bg-[#161b22] border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-4 sm:p-5 max-w-lg w-[95vw] m-auto focus:outline-none">
+    <div class="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-gray-800">
+        <h3 class="font-bold text-sm text-gray-900 dark:text-gray-100 flex items-center gap-2">
+            <span>✂️</span> Настройка фотографии профиля
+        </h3>
+        <button type="button" onclick="document.getElementById('avatar-crop-dialog').close()" class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 text-xl leading-none px-1">&times;</button>
+    </div>
+
+    <!-- Выбор формы аватара -->
+    <div class="mt-3.5">
+        <div class="text-xs font-semibold text-gray-700 dark:text-gray-300 mb-2">Форма аватара на вашей странице:</div>
+        <div class="grid grid-cols-3 gap-2" id="crop-shape-selector">
+            <button type="button" data-shape="squircle" class="crop-shape-btn flex flex-col items-center justify-center p-2.5 rounded-xl border-2 border-[#0077FF] bg-[#0077FF]/5 text-[#0077FF] font-medium text-xs transition">
+                <span class="w-7 h-7 rounded-lg bg-current opacity-80 mb-1"></span>
+                <span>Сквиркл</span>
+            </button>
+            <button type="button" data-shape="circle" class="crop-shape-btn flex flex-col items-center justify-center p-2.5 rounded-xl border-2 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 font-medium text-xs hover:border-gray-300 transition">
+                <span class="w-7 h-7 rounded-full bg-current opacity-80 mb-1"></span>
+                <span>Круглая</span>
+            </button>
+            <button type="button" data-shape="rect" class="crop-shape-btn flex flex-col items-center justify-center p-2.5 rounded-xl border-2 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 font-medium text-xs hover:border-gray-300 transition">
+                <span class="w-5 h-7 rounded-md bg-current opacity-80 mb-1"></span>
+                <span>Портрет 3:4</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Плашка для GIF-файлов -->
+    <div id="crop-gif-notice" class="hidden mt-3 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200">
+        Загружен анимированный GIF. Анимация сохраняется целиком в формате 1:1 (квадрат или круг).
+    </div>
+
+    <!-- Интерактивная зона холста кропа -->
+    <div id="crop-canvas-section" class="mt-3.5">
+        <div class="text-xs text-gray-500 mb-1 flex items-center justify-between">
+            <span>Перемещайте изображение мышкой или пальцем</span>
+            <span class="text-[11px] text-gray-400">Колёсико / ползунок — зум</span>
+        </div>
+        <div class="relative bg-gray-900 rounded-xl overflow-hidden flex items-center justify-center" style="height: 280px;">
+            <canvas id="crop-main-canvas" width="400" height="280" class="cursor-grab active:cursor-grabbing touch-none block"></canvas>
+        </div>
+        <!-- Ползунок зума -->
+        <div class="mt-2.5 flex items-center gap-3">
+            <span class="text-xs text-gray-400">🔍</span>
+            <input type="range" id="crop-zoom-range" min="1" max="3" step="0.05" value="1" class="flex-1 accent-[#0077FF]">
+            <span class="text-xs text-gray-400">🔎</span>
+        </div>
+    </div>
+
+    <!-- Предпросмотр миниатюры лица (для ленты и комментариев) -->
+    <div id="crop-thumb-section" class="mt-3.5 pt-3 border-t border-gray-100 dark:border-gray-800 flex items-center gap-3">
+        <div class="w-12 h-12 rounded-full overflow-hidden bg-gray-100 ring-2 ring-[#0077FF] shrink-0">
+            <canvas id="crop-thumb-preview" width="96" height="96" class="w-full h-full object-cover"></canvas>
+        </div>
+        <div class="text-xs text-gray-500">
+            <div class="font-medium text-gray-800 dark:text-gray-200">Миниатюра для ленты и чатов</div>
+            <div class="text-[11px] text-gray-400">Будет отображаться в сообщениях и комментариях</div>
+        </div>
+    </div>
+
+    <!-- Кнопки управления -->
+    <div class="mt-4 pt-3 border-t border-gray-100 dark:border-gray-800 flex items-center justify-end gap-2">
+        <button type="button" onclick="document.getElementById('avatar-crop-dialog').close()" class="px-3.5 py-2 rounded-xl text-xs font-medium text-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 transition">
+            Отмена
+        </button>
+        <button type="button" id="crop-save-btn" class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-4 py-2 rounded-xl transition shadow-sm">
+            Сохранить аватарку
+        </button>
+    </div>
+</dialog>
+
+<script>
+    let rawAvatarFile = null;
+    let sourceImage = null;
+    let currentShape = 'squircle';
+    let zoomLevel = 1;
+    let panX = 0, panY = 0;
+    let isPanning = false, startX = 0, startY = 0;
+
+    function handleAvatarFileSelect(input) {
+        if (!input.files || !input.files[0]) return;
+        rawAvatarFile = input.files[0];
+        const dialog = document.getElementById('avatar-crop-dialog');
+        const isGif = rawAvatarFile.type === 'image/gif';
+
+        const gifNotice = document.getElementById('crop-gif-notice');
+        const canvasSec = document.getElementById('crop-canvas-section');
+        const thumbSec = document.getElementById('crop-thumb-section');
+        const rectBtn = document.querySelector('.crop-shape-btn[data-shape="rect"]');
+
+        if (isGif) {
+            gifNotice.classList.remove('hidden');
+            canvasSec.classList.add('hidden');
+            thumbSec.classList.add('hidden');
+            rectBtn.classList.add('hidden');
+            setAvatarShape('squircle');
+            dialog.showModal();
+        } else {
+            gifNotice.classList.add('hidden');
+            canvasSec.classList.remove('hidden');
+            thumbSec.classList.remove('hidden');
+            rectBtn.classList.remove('hidden');
+
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                sourceImage = new Image();
+                sourceImage.onload = () => {
+                    zoomLevel = 1;
+                    document.getElementById('crop-zoom-range').value = 1;
+                    panX = 0; panY = 0;
+                    initCanvasCropper();
+                    dialog.showModal();
+                };
+                sourceImage.src = e.target.result;
+            };
+            reader.readAsDataURL(rawAvatarFile);
+        }
+    }
+
+    function setAvatarShape(shape) {
+        currentShape = shape;
+        document.querySelectorAll('.crop-shape-btn').forEach(btn => {
+            const active = btn.dataset.shape === shape;
+            btn.classList.toggle('border-[#0077FF]', active);
+            btn.classList.toggle('bg-[#0077FF]/5', active);
+            btn.classList.toggle('text-[#0077FF]', active);
+            btn.classList.toggle('border-gray-200', !active);
+            btn.classList.toggle('text-gray-600', !active);
+        });
+        if (sourceImage) redrawCropCanvas();
+    }
+
+    document.querySelectorAll('.crop-shape-btn').forEach(btn => {
+        btn.addEventListener('click', () => setAvatarShape(btn.dataset.shape));
+    });
+
+    function getTargetDimensions() {
+        if (currentShape === 'rect') return { width: 180, height: 240 }; // 3:4
+        return { width: 220, height: 220 }; // 1:1
+    }
+
+    function initCanvasCropper() {
+        const canvas = document.getElementById('crop-main-canvas');
+        canvas.onpointerdown = (e) => {
+            isPanning = true;
+            canvas.setPointerCapture(e.pointerId);
+            startX = e.clientX - panX;
+            startY = e.clientY - panY;
+        };
+        canvas.onpointermove = (e) => {
+            if (!isPanning) return;
+            panX = e.clientX - startX;
+            panY = e.clientY - startY;
+            redrawCropCanvas();
+        };
+        const endPan = () => { isPanning = false; };
+        canvas.onpointerup = endPan;
+        canvas.onpointercancel = endPan;
+
+        canvas.onwheel = (e) => {
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.08 : -0.08;
+            zoomLevel = Math.max(1, Math.min(3, zoomLevel + delta));
+            document.getElementById('crop-zoom-range').value = zoomLevel;
+            redrawCropCanvas();
+        };
+
+        document.getElementById('crop-zoom-range').oninput = (e) => {
+            zoomLevel = parseFloat(e.target.value);
+            redrawCropCanvas();
+        };
+
+        redrawCropCanvas();
+    }
+
+    function redrawCropCanvas() {
+        if (!sourceImage) return;
+        const canvas = document.getElementById('crop-main-canvas');
+        const ctx = canvas.getContext('2d');
+        const target = getTargetDimensions();
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // Рисуем затемнение фона
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Масштабирование картинки под холст
+        const baseScale = Math.max(target.width / sourceImage.width, target.height / sourceImage.height);
+        const finalScale = baseScale * zoomLevel;
+        const imgW = sourceImage.width * finalScale;
+        const imgH = sourceImage.height * finalScale;
+
+        const centerX = canvas.width / 2 + panX;
+        const centerY = canvas.height / 2 + panY;
+
+        ctx.save();
+        ctx.drawImage(sourceImage, centerX - imgW / 2, centerY - imgH / 2, imgW, imgH);
+        ctx.restore();
+
+        // Рисуем маску обрезки
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+        ctx.beginPath();
+        ctx.rect(0, 0, canvas.width, canvas.height);
+
+        const cropX = (canvas.width - target.width) / 2;
+        const cropY = (canvas.height - target.height) / 2;
+
+        if (currentShape === 'circle') {
+            ctx.arc(canvas.width / 2, canvas.height / 2, target.width / 2, 0, Math.PI * 2, true);
+        } else {
+            // Скругленный прямоугольник / сквиркл
+            const r = 20;
+            ctx.moveTo(cropX + r, cropY);
+            ctx.lineTo(cropX + target.width - r, cropY);
+            ctx.quadraticCurveTo(cropX + target.width, cropY, cropX + target.width, cropY + r);
+            ctx.lineTo(cropX + target.width, cropY + target.height - r);
+            ctx.quadraticCurveTo(cropX + target.width, cropY + target.height, cropX + target.width - r, cropY + target.height);
+            ctx.lineTo(cropX + r, cropY + target.height);
+            ctx.quadraticCurveTo(cropX, cropY + target.height, cropX, cropY + target.height - r);
+            ctx.lineTo(cropX, cropY + r);
+            ctx.quadraticCurveTo(cropX, cropY, cropX + r, cropY);
+            ctx.closePath();
+        }
+        ctx.fill('evenodd');
+
+        // Рамка контура
+        ctx.strokeStyle = '#0077FF';
+        ctx.lineWidth = 2.5;
+        if (currentShape === 'circle') {
+            ctx.beginPath();
+            ctx.arc(canvas.width / 2, canvas.height / 2, target.width / 2, 0, Math.PI * 2);
+            ctx.stroke();
+        } else {
+            ctx.beginPath();
+            const r = 20;
+            ctx.roundRect(cropX, cropY, target.width, target.height, r);
+            ctx.stroke();
+        }
+        ctx.restore();
+
+        // Обновляем превью миниатюры лица (1:1 круг)
+        updateThumbPreview(centerX, centerY, imgW, imgH, target);
+    }
+
+    function updateThumbPreview(centerX, centerY, imgW, imgH, target) {
+        const thumbCanvas = document.getElementById('crop-thumb-preview');
+        const tCtx = thumbCanvas.getContext('2d');
+        tCtx.clearRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+
+        // Для миниатюры берём верхний/центральный квадрат области
+        const cropSize = Math.min(target.width, target.height);
+        const mainCanvas = document.getElementById('crop-main-canvas');
+        const cropX = (mainCanvas.width - cropSize) / 2;
+        const cropY = (mainCanvas.height - target.height) / 2;
+
+        tCtx.drawImage(mainCanvas, cropX, cropY, cropSize, cropSize, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    }
+
+    // Сохранение и отправка формы
+    document.getElementById('crop-save-btn').onclick = async () => {
+        const dialog = document.getElementById('avatar-crop-dialog');
+        const mainCanvas = document.getElementById('crop-main-canvas');
+        const target = getTargetDimensions();
+        
+        // Масштаб при отрисовке (такой же как в redrawCropCanvas)
+        const baseScale = Math.max(target.width / sourceImage.width, target.height / sourceImage.height);
+        const finalScale = baseScale * zoomLevel;
+        
+        // Вычисляем координаты области кропа относительно исходного изображения
+        // panX/panY — это смещение центра изображения относительно центра холста
+        const imgW = sourceImage.width * finalScale;
+        const imgH = sourceImage.height * finalScale;
+        
+        const cropXInImg = (imgW - target.width) / 2 - (panX * (imgW / (sourceImage.width * baseScale)));
+        const cropYInImg = (imgH - target.height) / 2 - (panY * (imgH / (sourceImage.height * baseScale)));
+
+        // 1. Создаем финальный аватар высокого разрешения
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = target.width;
+        outCanvas.height = target.height;
+        const outCtx = outCanvas.getContext('2d');
+
+        // Рисуем часть исходного изображения прямо в целевой размер
+        outCtx.drawImage(
+            sourceImage,
+            cropXInImg / finalScale, cropYInImg / finalScale, // откуда брать
+            target.width / finalScale, target.height / finalScale, // размер области
+            0, 0, target.width, target.height // куда класть
+        );
+
+        // 2. Создаем квадратную миниатюру 128x128
+        const thumbCanvas = document.createElement('canvas');
+        thumbCanvas.width = 128;
+        thumbCanvas.height = 128;
+        const tCtx = thumbCanvas.getContext('2d');
+        const side = Math.min(target.width, target.height);
+        tCtx.drawImage(outCanvas, (target.width - side)/2, (target.height - side)/2, side, side, 0, 0, 128, 128);
+
+        const avatarBlob = await new Promise(r => outCanvas.toBlob(r, 'image/jpeg', 0.9));
+        const thumbBlob = await new Promise(r => thumbCanvas.toBlob(r, 'image/jpeg', 0.9));
+
+        const formData = new FormData();
+        formData.append('csrf_token', '{{ csrf_token() }}');
+        formData.append('avatar_shape', currentShape);
+        formData.append('avatar', new File([avatarBlob], 'avatar.jpg', { type: 'image/jpeg' }));
+        formData.append('avatar_thumb', new File([thumbBlob], 'thumb.jpg', { type: 'image/jpeg' }));
+
+        const resp = await fetch('{{ url_for("upload_avatar", username=user.username) }}', {
+            method: 'POST',
+            body: formData,
+            headers: { 'HX-Request': 'true' }
+        });
+
+        if (resp.ok) {
+            const html = await resp.text();
+            const container = document.getElementById('avatar-{{ user.username }}');
+            if (container) container.outerHTML = html;
+            dialog.close();
+        }
+    };
+
+    // Отдельная загрузка фото в фотоленту профиля (без текста поста).
+    // POST /profile/<username>/photo создаёт пост только с картинкой,
+    // после чего перезагружаем страницу — фото появляется в сетке.
+    async function uploadProfilePhoto(input) {
+        if (!input.files || !input.files[0]) return;
+        const fd = new FormData();
+        fd.append('csrf_token', '{{ csrf_token() }}');
+        fd.append('photo', input.files[0]);
+        try {
+            const resp = await fetch('{{ url_for("upload_photo", username=user.username) }}', {
+                method: 'POST',
+                body: fd,
+            });
+            if (resp.ok || resp.redirected) {
+                window.location.reload();
+            } else {
+                alert('Не удалось загрузить фото. Проверьте формат и размер (до 4 МБ).');
+            }
+        } catch (e) {
+            alert('Ошибка сети при загрузке фото.');
+        }
+        input.value = '';
+    }
+</script>
+{% endif %}
 {% endblock %}

@@ -25,3 +25,4 @@ backups/
 static/uploads/
 infra.md
 vibenet_research.md
+app.py

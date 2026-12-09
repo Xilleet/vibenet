@@ -569,13 +569,22 @@ def feed():
         FROM posts
         JOIN users ON posts.user_id = users.id
         {where_sql}
-        ORDER BY posts.created_at DESC, posts.id DESC
+        ORDER BY posts.id DESC
         LIMIT ? OFFSET ?
     ''', (viewer_id, viewer_id, *filter_params, POSTS_PER_PAGE, offset)).fetchall()
 
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab
     )
+
+def _avatar_classes_for_shape(shape):
+    """Генерирует CSS-классы для карточки аватара на профиле в зависимости от формы."""
+    base = 'w-full text-5xl font-bold ring-4 ring-white dark:ring-[#161b22] shadow-sm'
+    if shape == 'circle':
+        return f'{base} aspect-square rounded-full'
+    if shape == 'rect':
+        return f'{base} aspect-[3/4] rounded-2xl'
+    return f'{base} aspect-square rounded-2xl'
 
 def _save_post_image(file):
     """Проверяет, поворачивает по EXIF и сжимает картинку поста до 1200px."""
@@ -592,7 +601,9 @@ def _save_post_image(file):
     try:
         img = Image.open(file)
         img.load()
-    except (UnidentifiedImageError, OSError):
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        # SyntaxError поднимает PIL на ломаных PNG (битый chunk и т.п.) —
+        # это тоже «не картинка», отбиваем как прочий мусор, а не 500-й.
         return None, 'Файл не похож на картинку'
 
     dir_path = os.path.join(app.static_folder, 'uploads', 'posts')
@@ -810,7 +821,7 @@ def search():
             FROM posts
             JOIN users ON posts.user_id = users.id
             WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
-            ORDER BY posts.created_at DESC, posts.id DESC
+            ORDER BY posts.id DESC
             LIMIT 30
         ''', (viewer_id, viewer_id, pattern)).fetchall()
 
@@ -1126,31 +1137,10 @@ def delete_comment(comment_id):
 
 @app.route('/profile/<username>/avatar', methods=['POST'])
 def upload_avatar(username):
-    """Загрузка аватарки на СВОЁМ профиле. HTMX: ответ — partial _avatar.html.
-
-    Принцип хранения: БАЙТЫ — на диске (static/uploads/avatars/), в базе —
-    только ПУТЬ (users.avatar_path). Отсюда вся защита:
-
-      1. request.files достаёт файл из multipart/form-data (форма на своём
-         профиле шлёт его через hx-encoding — HTMX умеет файлы).
-      2. Три рубежа проверки: расширение по белому списку; размер до
-         обработки (seek/tell, не читая всё); РЕАЛЬНОЕ содержимое через PIL —
-         Image.open падает на переименованном в .png мусоре. Имени файла и
-         mimetype клиента не верим вообще.
-      3. Обработка: центр-кроп в квадрат + ужим до 256x256 JPEG — аватарка
-         не весит мегабайты и не портит вес страницы.
-      4. Имя файла СГЕНЕРИРОВАНО (secrets.token_hex): имя клиента не
-         используется никогда — оно может быть каким угодно, вплоть до
-         '../../app.py' (path traversal). Случайное имя заодно убивает
-         коллизии и сбрасывает кэш браузера при смене аватарки.
-      5. В базу пишем путь ОТНОСИТЕЛЬНЫЙ static/ — абсолютный привязал бы
-         приложение к конкретной машине. Старый файл удаляем, чтобы не
-         копить мусор."""
+    """Загрузка аватара с выбором формы (круг / сквиркл / портрет 3:4) и миниатюры."""
     user = current_user()
     if not user:
         return redirect(url_for('login'))
-
-    # Чужой профиль — не 404 (профиль-то существует), а 403: «есть, но не твоё».
     if user['username'] != username:
         abort(403)
 
@@ -1163,81 +1153,105 @@ def upload_avatar(username):
 
     error = None
     file = request.files.get('avatar')
+    thumb_file = request.files.get('avatar_thumb')
+    avatar_shape = request.form.get('avatar_shape', profile['avatar_shape'] or 'squircle')
+    if avatar_shape not in ('circle', 'squircle', 'rect'):
+        avatar_shape = 'squircle'
 
     if not file or not file.filename:
         error = 'Файл не выбран'
     else:
         ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
         if ext not in ALLOWED_AVATAR_EXTS:
-            error = ('Разрешены только картинки: '
-                     + ', '.join(sorted(ALLOWED_AVATAR_EXTS)))
+            error = 'Разрешены только картинки: ' + ', '.join(sorted(ALLOWED_AVATAR_EXTS))
         else:
-            # Размер ДО обработки: seek(0, 2) — в конец файла, tell() —
-            # сколько байт прошли (= размер), seek(0) — назад, читать сначала.
             file.seek(0, 2)
             if file.tell() > MAX_AVATAR_BYTES:
-                error = ('Файл больше '
-                         f'{MAX_AVATAR_BYTES // (1024 * 1024)} МБ')
+                error = f'Файл больше {MAX_AVATAR_BYTES // (1024 * 1024)} МБ'
             else:
                 file.seek(0)
                 try:
                     img = Image.open(file)
-                    img.load()  # Image.open ленивый: грузим байты принудительно
+                    img.load()
                 except (UnidentifiedImageError, OSError):
                     img = None
+
                 if img is None:
                     error = 'Это не похоже на картинку'
                 else:
                     dir_path = os.path.join(app.static_folder, 'uploads', 'avatars')
                     os.makedirs(dir_path, exist_ok=True)
 
+                    main_name = None
+                    thumb_name = None
+
+                    # Анимированный GIF сохраняем как есть
                     if img.format == 'GIF' and getattr(img, 'is_animated', False):
-                        # Анимацию оставляем нетронутой (лимит 2 МБ уже проверен),
-                        # круглую обрезку сделает CSS object-cover в _avatar.html.
-                        name = f'{secrets.token_hex(16)}.gif'
+                        main_name = f'{secrets.token_hex(16)}.gif'
                         file.seek(0)
-                        file.save(os.path.join(dir_path, name))
+                        file.save(os.path.join(dir_path, main_name))
+                        thumb_name = None  # для GIF миниатюра откатывается на основной файл
+                        if avatar_shape == 'rect':
+                            avatar_shape = 'squircle'
                     else:
-                        # Квадратный центр-кроп: короткая сторона целиком,
-                        # лишнее срезаем симметрично (лицо обычно в центре).
-                        w, h = img.size
-                        side = min(w, h)
-                        left, top = (w - side) // 2, (h - side) // 2
-                        img = img.crop((left, top, left + side, top + side))
-                        if side > AVATAR_SIZE:
-                            # thumbnail только уменьшает — маленькие не растягиваем
-                            img.thumbnail((AVATAR_SIZE, AVATAR_SIZE))
-                        # JPEG не умеет альфу и палитры — конвертируем в RGB
-                        # (GIF/PNG часто палитровые или с прозрачностью).
+                        img = ImageOps.exif_transpose(img)
+                        # Сжимаем длинную сторону до 600px для экономии места
+                        img.thumbnail((600, 800))
                         img = img.convert('RGB')
+                        main_name = f'{secrets.token_hex(16)}.jpg'
+                        img.save(os.path.join(dir_path, main_name), 'JPEG', quality=88)
 
-                        name = f'{secrets.token_hex(16)}.jpg'
-                        img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
+                        # Обработка миниатюры лица (если передана из модалки)
+                        if thumb_file and thumb_file.filename:
+                            try:
+                                thumb_file.seek(0)
+                                t_img = Image.open(thumb_file)
+                                t_img.load()
+                                t_img = ImageOps.exif_transpose(t_img)
+                                t_img.thumbnail((128, 128))
+                                t_img = t_img.convert('RGB')
+                                thumb_name = f'{secrets.token_hex(16)}_thumb.jpg'
+                                t_img.save(os.path.join(dir_path, thumb_name), 'JPEG', quality=85)
+                            except (UnidentifiedImageError, OSError):
+                                thumb_name = None
+                        else:
+                            # Автоматический квадратный центр-кроп для миниатюры
+                            w, h = img.size
+                            side = min(w, h)
+                            left, top = (w - side) // 2, (h - side) // 2
+                            t_img = img.crop((left, top, left + side, top + side))
+                            t_img.thumbnail((128, 128))
+                            thumb_name = f'{secrets.token_hex(16)}_thumb.jpg'
+                            t_img.save(os.path.join(dir_path, thumb_name), 'JPEG', quality=85)
 
-                    # Старый файл — в мусор, чтобы uploads не пухли.
-                    if profile['avatar_path']:
-                        try:
-                            os.remove(os.path.join(app.static_folder,
-                                                   profile['avatar_path']))
-                        except OSError:
-                            pass  # файла уже нет — не страшно
+                    # Удаляем старые файлы аватара и миниатюры
+                    for old_path in (profile['avatar_path'], profile['avatar_thumb_path']):
+                        if old_path:
+                            try:
+                                os.remove(os.path.join(app.static_folder, old_path))
+                            except OSError:
+                                pass
+
+                    new_avatar_path = f'uploads/avatars/{main_name}'
+                    new_thumb_path = f'uploads/avatars/{thumb_name}' if thumb_name else None
 
                     conn.execute(
-                        'UPDATE users SET avatar_path = ? WHERE id = ?',
-                        (f'uploads/avatars/{name}', profile['id'])
+                        'UPDATE users SET avatar_path = ?, avatar_thumb_path = ?, avatar_shape = ? WHERE id = ?',
+                        (new_avatar_path, new_thumb_path, avatar_shape, profile['id'])
                     )
                     conn.commit()
 
-    # g.current_user закэшировался до UPDATE — рендерим из свежей строки:
-    # аватарка видна в ответе сразу, без перезагрузки.
     profile = conn.execute(
         'SELECT * FROM users WHERE username = ?', (username,)
     ).fetchone()
+
+    av_classes = _avatar_classes_for_shape(profile['avatar_shape'] or 'squircle')
     return render_template(
         '_avatar.html',
         av_user=profile,
-        av_size='w-20 h-20 text-2xl font-semibold border-4 border-white',
+        av_size=av_classes,
         av_id=f'avatar-{username}',
+        is_profile_card=True,
         error=error,
     )
 
@@ -1329,6 +1343,165 @@ def upload_cover(username):
         '_profile_cover.html', user=profile, cover_error=cover_error
     )
 
+#-----------------------------------------------
+# Просмотрщик фото (фотолента профиля)
+#-----------------------------------------------
+
+@app.route('/post/<int:post_id>/viewer')
+def post_viewer(post_id):
+    """Фрагмент модального окна-просмотрщика фото (HTMX -> #global-viewer-content).
+
+    Листание «как в старом ВК»: prev/next — это соседние по времени фото-посты
+    ТОГО ЖЕ автора. Одним запросом вытягиваем весь ряд ID фото-постов автора
+    (от новых к старым), находим в нём текущий и берём соседей слева/справа.
+
+    Пост без картинки сюда попасть не должен (кнопки фотоленты ведут только
+    на фото-посты), но если URL подтянули вручную — отдаём дружелюбный
+    фрагмент, а не роняем шаблон на url_for('static', filename=None).
+
+    post_id передаётся в шаблон явно: _post_comments.html строит ссылки вида
+    /post/<post_id>/comments, и без этой переменной рендер падает с
+    UndefinedError (старая версия роута не передавала её — главный баг,
+    из-за которого просмотрщик «сломался»)."""
+    viewer_id = current_user()['id'] if current_user() else 0
+    conn = get_db()
+
+    post = conn.execute('''
+        SELECT posts.*, users.username, users.full_name, users.avatar_path,
+               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+               EXISTS (SELECT 1 FROM likes WHERE likes.post_id = posts.id AND likes.user_id = ?) AS liked
+        FROM posts
+        JOIN users ON posts.user_id = users.id
+        WHERE posts.id = ?
+    ''', (viewer_id, post_id)).fetchone()
+
+    if not post or not post['image_path']:
+        return ('<div class="p-10 text-center text-white/80 bg-black/85 rounded-2xl">'
+                'Фото не найдено или было удалено.</div>')
+
+    # Фотолента автора: только посты с картинкой, от новых к старым.
+    ids = [r['id'] for r in conn.execute('''
+        SELECT id FROM posts
+        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        ORDER BY id DESC
+    ''', (post['user_id'],)).fetchall()]
+    idx = ids.index(post_id) if post_id in ids else 0
+    prev_post_id = ids[idx - 1] if idx - 1 >= 0 else None      # новее (слева)
+    next_post_id = ids[idx + 1] if idx + 1 < len(ids) else None  # старше (справа)
+
+    comments = conn.execute('''
+        SELECT comments.*, users.username, users.full_name, users.avatar_path
+        FROM comments
+        JOIN users ON comments.user_id = users.id
+        WHERE comments.post_id = ?
+        ORDER BY comments.created_at ASC, comments.id ASC
+    ''', (post_id,)).fetchall()
+
+    return render_template(
+        '_post_viewer.html', post=post, post_id=post_id,
+        comments=comments, post_owner_id=post['user_id'],
+        prev_post_id=prev_post_id, next_post_id=next_post_id,
+        photos_total=len(ids), photo_index=idx,
+    )
+
+
+@app.route('/profile/<username>/photo', methods=['POST'])
+def upload_photo(username):
+    """Загрузка отдельного фото на свою стену (без текста поста).
+
+    Создаёт пост с пустым content и одной картинкой — так фото попадает в
+    общую фотоленту профиля и открывается в просмотрщике. Это и есть
+    «грузить фото отдельно, а не только чтобы подтягивалось к посту».
+    Альбомы пока не делаем (отдельная фича позже)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    if user['username'] != username:
+        abort(403)
+
+    conn = get_db()
+    profile = conn.execute(
+        'SELECT id, username FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not profile:
+        abort(404)
+
+    file = request.files.get('photo')
+    if not file or not file.filename:
+        flash('Файл не выбран')
+        return redirect(url_for('profile', username=username))
+
+    image_path, error = _save_post_image(file)
+    if error:
+        flash(error)
+        return redirect(url_for('profile', username=username))
+
+    conn.execute(
+        'INSERT INTO posts (user_id, content, image_path, created_at) '
+        'VALUES (?, ?, ?, ?)',
+        (profile['id'], '', image_path,
+         datetime.now().isoformat(timespec='seconds'))
+    )
+    conn.commit()
+    return redirect(url_for('profile', username=username))
+
+
+@app.route('/post/<int:post_id>/delete-photo', methods=['POST'])
+def delete_photo(post_id):
+    """Удаляет фото из поста (HTMX, HX-Redirect -> профиль).
+
+    Логика мягче, чем «снести пост»: если у поста есть текст — снимаем
+    только картинку (текст остаётся, фото уходит из ленты); если пост
+    состоял только из фото — удаляем пост целиком (пустой пост не нужен).
+    Дочерние лайки/комментарии сносим явно: FK без CASCADE, как в delete_post."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id, user_id, content, image_path FROM posts WHERE id = ?',
+        (post_id,)
+    ).fetchone()
+    if not post:
+        abort(404)
+    if post['user_id'] != user['id']:
+        abort(403)
+    if not post['image_path']:
+        abort(404)
+
+    try:
+        os.remove(os.path.join(app.static_folder, post['image_path']))
+    except OSError:
+        pass
+
+    if post['content'] and post['content'].strip():
+        # Пост осмысленный (есть текст) — оставляем, убираем только картинку.
+        conn.execute(
+            'UPDATE posts SET image_path = NULL WHERE id = ?', (post_id,)
+        )
+    else:
+        # Пост — только фото: удаляем целиком, как delete_post (FK!).
+        conn.execute('DELETE FROM likes WHERE post_id = ?', (post_id,))
+        conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
+        conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
+        conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
+        conn.execute(
+            'UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',
+            (post_id,)
+        )
+        conn.execute('DELETE FROM posts WHERE id = ?', (post_id,))
+    conn.commit()
+
+    # HX-Redirect: htmx сделает полную навигацию на профиль — модалка
+    # просмотрщика закроется вместе с перезагрузкой, сетка фото обновится.
+    resp = Response('', status=200)
+    resp.headers['HX-Redirect'] = url_for(
+        'profile', username=user['username']
+    )
+    return resp
+
 
 @app.route('/profile/<username>/cover/delete', methods=['POST'])
 def delete_cover(username):
@@ -1360,6 +1533,39 @@ def delete_cover(username):
         'SELECT * FROM users WHERE username = ?', (username,)
     ).fetchone()
     return render_template('_profile_cover.html', user=profile)
+
+@app.route('/profile/<username>/status', methods=['GET', 'POST'])
+def profile_status(username):
+    """Просмотр и inline HTMX-редактирование статуса под именем."""
+    user = current_user()
+    conn = get_db()
+    target = conn.execute(
+        'SELECT id, username, status FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+
+    is_owner = bool(user and user['username'] == username)
+
+    if request.method == 'POST':
+        if not is_owner:
+            abort(403)
+        new_status = request.form.get('status', '').strip()[:140]
+        conn.execute(
+            'UPDATE users SET status = ? WHERE id = ?', (new_status, target['id'])
+        )
+        conn.commit()
+        target = conn.execute(
+            'SELECT id, username, status FROM users WHERE id = ?', (target['id'],)
+        ).fetchone()
+        return render_template(
+            '_profile_status.html', p_user=target, is_owner=is_owner, edit_mode=False
+        )
+
+    edit_mode = is_owner and request.args.get('edit') == '1'
+    return render_template(
+        '_profile_status.html', p_user=target, is_owner=is_owner, edit_mode=edit_mode
+    )
 
 @app.route('/profile/<username>/edit', methods=['GET', 'POST'])
 def profile_edit(username):
@@ -1724,7 +1930,7 @@ def profile(username):
             FROM posts
             JOIN users ON posts.user_id = users.id
             WHERE posts.user_id = ?
-            ORDER BY (posts.id = ?) DESC, posts.created_at DESC, posts.id DESC
+            ORDER BY (posts.id = ?) DESC, posts.id DESC
             LIMIT ? OFFSET ?
         ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
 
@@ -1734,10 +1940,36 @@ def profile(username):
           AND (requester_id = ? OR addressee_id = ?)
     ''', (user['id'], user['id'])).fetchone()[0]
 
+    # Виджет друзей: до 6 человек для сетки 3x2 в левой колонке
+    friends_preview = conn.execute('''
+        SELECT users.id, users.username, users.full_name, users.avatar_path
+        FROM friendships
+        JOIN users ON users.id = CASE WHEN friendships.requester_id = ?
+                                       THEN friendships.addressee_id
+                                       ELSE friendships.requester_id END
+        WHERE (friendships.requester_id = ? OR friendships.addressee_id = ?)
+          AND friendships.status = 'accepted'
+        ORDER BY friendships.id DESC
+        LIMIT 6
+    ''', (user['id'], user['id'], user['id'])).fetchall()
+
+    # Фотостатус: последние фото/граффити из постов автора (до 8 штук —
+    # две строки сетки 4×N). Просмотрщик по клику листает ВСЕ фото автора,
+    # а не только эти 8, поэтому превью больше делать не нужно.
+    recent_photos = conn.execute('''
+        SELECT id, image_path, created_at
+        FROM posts
+        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        ORDER BY id DESC
+        LIMIT 8
+    ''', (user['id'],)).fetchall()
+
     return render_template(
         'profile.html', user=user, posts=posts,
         page=page, total_pages=total_pages,
         friends_count=friends_count,
+        friends_preview=friends_preview,
+        recent_photos=recent_photos,
         friend_state=friendship_state(conn, viewer_id, user['id']),
         on_profile_wall=True,
         pinned_post_id=user['pinned_post_id'],

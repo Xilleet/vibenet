@@ -1,0 +1,73 @@
+<dialog id="upload-photo-dialog"
+        hx-on:click="if (event.target === this) this.close()"
+        hx-on:close="
+            const form = this.querySelector('form');
+            const img = this.querySelector('.js-upload-preview img');
+            if (img && img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+            if (img) img.removeAttribute('src');
+            this.querySelector('.js-upload-preview')?.classList.add('hidden');
+            const err = document.getElementById('upload-photo-error');
+            if (err) err.innerHTML = '';
+            if (form) form.reset();
+        "
+        class="backdrop:bg-black/70 bg-white dark:bg-[#161b22] border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-4 sm:p-5 max-w-md w-[95vw] m-auto focus:outline-none">
+    <div class="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-gray-800">
+        <h3 class="font-bold text-sm text-gray-900 dark:text-gray-100">Загрузить фотографию</h3>
+        <button type="button"
+                onclick="document.getElementById('upload-photo-dialog').close()"
+                class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 text-xl leading-none px-1">&times;</button>
+    </div>
+
+    <form hx-post="{{ url_for('upload_photo', username=upload_user.username, from_page=upload_from) }}"
+          hx-encoding="multipart/form-data"
+          hx-target="{{ '#photos-gallery-wrap' if upload_from == 'gallery' else '#profile-photos-card' }}"
+          hx-swap="outerHTML"
+          class="mt-4 space-y-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div id="upload-photo-error"></div>
+
+        <label class="block cursor-pointer border-2 border-dashed border-gray-200 dark:border-gray-700 hover:border-[#0077FF] rounded-xl p-4 text-center transition">
+            <span class="block text-xs font-medium text-gray-700 dark:text-gray-300">Выберите картинку или GIF (до 4 МБ)</span>
+            <input type="file" name="image" required
+                   accept="image/png,image/jpeg,image/gif,image/webp"
+                   hx-on:change="
+                       const dlg = document.getElementById('upload-photo-dialog');
+                       const box = dlg.querySelector('.js-upload-preview');
+                       const img = box.querySelector('img');
+                       if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+                       const file = this.files[0];
+                       if (file) {
+                           img.src = URL.createObjectURL(file);
+                           box.classList.remove('hidden');
+                       } else {
+                           img.removeAttribute('src');
+                           box.classList.add('hidden');
+                       }
+                   "
+                   class="sr-only">
+        </label>
+
+        <div class="js-upload-preview hidden text-center">
+            <img src="" alt="Превью" class="max-h-56 mx-auto rounded-lg border border-gray-200 object-contain">
+        </div>
+
+        <div>
+            <textarea name="caption" rows="2" maxlength="500"
+                      placeholder="Подпись к фото (необязательно)..."
+                      class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm resize-none focus:outline-none focus:border-[#0077FF]"></textarea>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
+            <button type="button"
+                    onclick="document.getElementById('upload-photo-dialog').close()"
+                    class="px-3.5 py-2 rounded-xl text-xs font-medium text-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 transition">
+                Отмена
+            </button>
+            <button type="submit"
+                    class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-4 py-2 rounded-xl transition shadow-sm">
+                Загрузить
+            </button>
+        </div>
+    </form>
+</dialog>
