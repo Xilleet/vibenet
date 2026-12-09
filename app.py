@@ -42,6 +42,11 @@ from flask import (
     url_for,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+# Защита от PIL decompression-bomb (DoS): крошечный файл, распаковывающийся
+# в гигантский растр во время img.load()/thumbnail(). 25 МП достаточно для
+# любой разумной фотографии — больше отбивается DecompressionBombError.
+Image.MAX_IMAGE_PIXELS = 25_000_000
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -77,7 +82,24 @@ app = Flask(__name__)
 # SECRET_KEY подписывает сессионные cookies (в т.ч. CSRF-токен внутри сессии).
 # Сначала читаем переменную окружения SECRET_KEY, иначе — dev-значение.
 # Для прода: python -c "import secrets; print(secrets.token_hex(32))"
-app.secret_key = os.environ.get('SECRET_KEY', 'vibenet-dev-secret-change-this-in-production')
+DEFAULT_DEV_SECRET_KEY = 'vibenet-dev-secret-change-this-in-production'
+app.secret_key = os.environ.get('SECRET_KEY', DEFAULT_DEV_SECRET_KEY)
+
+
+def _enforce_production_secret_key(env=os.environ):
+    """Fail-fast (security): в production refuse to start с деволтным SECRET_KEY.
+    Иначе ключ известен атакующему → он куёт сессионные cookies (user_id, CSRF)
+    и получает account takeover без пароля. Вызывается при импорте модуля,
+    поэтому срабатывает и под gunicorn, и под `python app.py`."""
+    if env.get('VIBENET_ENV') == 'production' and app.secret_key == DEFAULT_DEV_SECRET_KEY:
+        raise RuntimeError(
+            'VIBENET_ENV=production, но SECRET_KEY не задан (или равен dev-умолчанию). '
+            'Сгенерируйте: python -c "import secrets; print(secrets.token_hex(32))" '
+            'и передайте через переменную окружения SECRET_KEY.'
+        )
+
+
+_enforce_production_secret_key()
 
 # Безопасность сессионных cookie:
 # HttpOnly защищает от XSS (JS не может прочитать cookie сессии).
@@ -420,6 +442,23 @@ def log_request_end(response):
     if label:
         log_security(label, path=request.path)
 
+    return response
+
+
+@app.after_request
+def set_security_headers(response):
+    """Базовые security-заголовки на каждый ответ (clickjacking, MIME-sniff,
+    referrer-leak, HSTS за HTTPS). setdefault — не перетираем, если прокси
+    уже задал значение. HSTS только при request.is_secure (ProxyFix x_proto=1
+    видит HTTPS за туннелем) — иначе в dev на http можно заблокировать себе
+    доступ к сайту долгой HSTS-инструкцией."""
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    if request.is_secure:
+        response.headers.setdefault(
+            'Strict-Transport-Security', 'max-age=31536000; includeSubDomains'
+        )
     return response
 
 
@@ -2450,6 +2489,11 @@ def login():
                 'login.html', error='Неверный логин или пароль'
             )
 
+        # Регенерируем сессию на входе — защита от session fixation: атакующий
+        # не может подсунуть жертве известную ему cookie и ехать на ней после
+        # логина. Старая сессия (в т.ч. csrf_token) сбрасывается, csrf_protect
+        # перевыпустит токен на следующем запросе.
+        session.clear()
         session['user_id'] = user['id']
         return redirect(url_for('feed'))
 
@@ -2458,8 +2502,8 @@ def login():
 
 @app.route('/logout', methods=['POST'])
 def logout():
-    """Выход — просто выкидываем user_id из сессии."""
-    session.pop('user_id', None)
+    """Выход — полностью очищаем сессию (user_id, csrf_token и пр.)."""
+    session.clear()
     return redirect(url_for('feed'))
 
 
@@ -2471,4 +2515,7 @@ if __name__ == '__main__':
     # импорте — иначе pytest получал бы пустой vibenet.log в репо.
     # Для прода wsgi-точка входа вызывает logging_config.setup_logging(app) сама.
     setup_logging(app)
-    app.run(debug=True, port=5000)
+    # debug=True включает интерактивный Werkzeug-дебаггер — в проде это RCE
+    # (PIN выводим из машины). Поэтому по умолчанию debug=False, и включается
+    # только явно через FLASK_DEBUG=1 (dev). Для прода — gunicorn/WSGI.
+    app.run(debug=os.environ.get('FLASK_DEBUG') == '1', port=5000)

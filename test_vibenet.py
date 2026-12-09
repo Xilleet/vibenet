@@ -1239,6 +1239,64 @@ def test_friends_list_hover_card(client):
 
 
 # ---------------------------------------------------------------------------
+# 18. Security hardening (deployment safety)
+# ---------------------------------------------------------------------------
+
+def test_security_headers_present(client):
+    """Базовые security-заголовки на каждый ответ."""
+    resp = client.get('/login')
+    assert resp.headers.get('X-Content-Type-Options') == 'nosniff'
+    assert resp.headers.get('X-Frame-Options') == 'DENY'
+    assert resp.headers.get('Referrer-Policy') == 'strict-origin-when-cross-origin'
+
+
+def test_login_regenerates_session(client):
+    """На входе сессия регенерируется — защита от session fixation:
+    предустановленное в сессии значение не переживает логин."""
+    with client.session_transaction() as s:
+        s['fixation_marker'] = 'evil-payload'
+    login(client, 'ivan', 'ivan123')
+    with client.session_transaction() as s:
+        assert 'fixation_marker' not in s          # сессия очищена на входе
+        assert s.get('user_id') == 1               # но юзер залогинен
+
+
+def test_logout_clears_session(client):
+    """Выход полностью очищает сессию (не только user_id)."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    with client.session_transaction() as s:
+        assert 'user_id' in s
+    client.post('/logout', data={'csrf_token': token})  # без follow_redirects — иначе GET /feed перевыпустит csrf_token
+    with client.session_transaction() as s:
+        assert 'user_id' not in s
+        assert 'csrf_token' not in s
+
+
+def test_production_secret_key_guard():
+    """В production запуск с dev-умолчанием SECRET_KEY — fail-fast."""
+    import app as app_module
+    # production + деволтный ключ -> RuntimeError
+    with pytest.raises(RuntimeError):
+        app_module._enforce_production_secret_key({'VIBENET_ENV': 'production'})
+    # production + настоящий ключ -> тихо
+    orig = app_module.app.secret_key
+    app_module.app.secret_key = 'x' * 64
+    try:
+        app_module._enforce_production_secret_key({'VIBENET_ENV': 'production'})
+    finally:
+        app_module.app.secret_key = orig
+    # не production -> тихо даже с деволтным ключом
+    app_module._enforce_production_secret_key({})
+
+
+def test_pil_decompression_bomb_limit():
+    """PIL-лимит на пиксели выставлен (защита от decompression-bomb DoS)."""
+    from PIL import Image
+    assert Image.MAX_IMAGE_PIXELS <= 25_000_000
+
+
+# ---------------------------------------------------------------------------
 # 16. Форма аватара (rect/circle/squircle) и миниатюры
 # ---------------------------------------------------------------------------
 
