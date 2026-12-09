@@ -26,6 +26,7 @@ VibeNet — мини-соцсеть на Flask.
 import os
 import re
 import secrets
+import time
 from datetime import datetime
 
 from flask import (
@@ -43,7 +44,19 @@ from flask import (
 from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import logging_config
 from db import close_db, get_db
+from logging_config import (
+    log_access as log_access_event,
+)
+from logging_config import (
+    log_error as log_error_event,
+)
+from logging_config import (
+    log_security,
+    security_label_for_status,
+    setup_logging,
+)
 from migrate import run as run_migrations
 from ratelimit import (
     check as rl_check,
@@ -73,6 +86,12 @@ app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024  # 6 МБ
 # Один запрос — одно соединение с БД: get_db() кэширует его в flask.g,
 # а в конце запроса Flask сам вызывает close_db() (даже при исключении).
 app.teardown_appcontext(close_db)
+
+# Логирование настраивается НЕ при импорте, а при запуске приложения —
+# см. logging_config.setup_logging и блок if __name__ == '__main__' внизу.
+# Причина: module-level setup_logging открывал бы vibenet.log даже при
+# импорте app под pytest, оставляя пустой файл в репо. Для прода wsgi-точка
+# входа (Waitress/Gunicorn) должна сама вызвать logging_config.setup_logging(app).
 
 # Постов на страницу в ленте и на стене профиля.
 POSTS_PER_PAGE = 10
@@ -267,6 +286,62 @@ def chat_day_filter(iso_str):
     if d.year != today.year:
         return f'{d.day} {month} {d.year}'
     return f'{d.day} {month}'
+
+# ---------------------------------------------------------------------------
+# Логирование запросов
+# ---------------------------------------------------------------------------
+
+@app.before_request
+def log_request_start():
+    """Ставит метку старта запроса в flask.g — после_request считает длительность.
+
+    Зарегистрирован ПЕРВЫМ среди before_request: даже если последующий
+    before_request (rate_limit_protect) вернёт ответ и прервёт цепочку,
+    метка уже стоит, и after_request сможет посчитать duration. Без этого
+    отвергнутые rate-limit'ом запросы логировались бы с duration='- '."""
+    g.req_start = time.monotonic()
+
+
+@app.after_request
+def log_request_end(response):
+    """Access-лог на каждый запрос + security-лог для 400/403/429.
+
+    /static/ не логируем — шум от ассетов заглушит полезные записи.
+
+    Security-лог реализован централизованно по статусу, а не россыпью
+    хуков в каждом роуте: abort(403) разбросан по ~15 местам в app.py,
+    и дублировать log_security рядом с каждым — хрупко и легко забыть.
+    Здесь же одно место ловит все 403 (и 400-CSRF, и 429-rate-limit)
+    единообразно. Неудачный вход (статус 200 — форма перерисовывается)
+    статусом не выделяется, его логирует сам роут login()."""
+    if request.path.startswith('/static/'):
+        return response
+
+    started = getattr(g, 'req_start', None)
+    duration_ms = int((time.monotonic() - started) * 1000) if started else 0
+
+    # method/path/status/IP/duration — IP подставляет _IpFilter из формата.
+    # path без query-string: в URL VibeNet нет секретов, но defensively
+    # не пишем ?token=..., если такое когда-нибудь появится.
+    log_access_event(request.method, request.path, response.status_code, duration_ms)
+
+    label = security_label_for_status(response.status_code)
+    if label:
+        log_security(label, path=request.path)
+
+    return response
+
+
+@app.errorhandler(500)
+def log_server_error(exc):
+    """Логирует необработанное исключение с traceback, затем отдаёт 500.
+
+    В debug-режиме (app.run(debug=True)) и при TESTING Flask НЕ преобразует
+    исключения в 500 — вмешивается дебаггер/прокидывается наружу, и этот
+    хук не срабатывает. В проде (debug=False) — срабатывает на каждой 5xx."""
+    log_error_event(exc)
+    return Response('Внутренняя ошибка сервера.', status=500)
+
 
 # ---------------------------------------------------------------------------
 # Rate limiting
@@ -1827,6 +1902,11 @@ def login():
         if (not user
                 or not user['password_hash']
                 or not check_password_hash(user['password_hash'], password)):
+            # Security-событие: неудачный вход. Статус ответа 200 (форма
+            # перерисовывается), поэтому after_request его не пометит —
+            # логируем явно. Логируем ТОЛЬКО username: он и так публичный
+            # (в URL профиля), а пароль в лог попасть не должен никогда.
+            log_security('failed login', username=username or '<empty>')
             return render_template(
                 'login.html', error='Неверный логин или пароль'
             )
@@ -1848,4 +1928,8 @@ if __name__ == '__main__':
     # Применяем все pending-миграции перед стартом сервера.
     # Если миграций нет — run() просто вернётся сразу.
     run_migrations()
+    # Настраиваем логирование (stdout + rotating-файл) здесь, а не при
+    # импорте — иначе pytest получал бы пустой vibenet.log в репо.
+    # Для прода wsgi-точка входа вызывает logging_config.setup_logging(app) сама.
+    setup_logging(app)
     app.run(debug=True, port=5000)

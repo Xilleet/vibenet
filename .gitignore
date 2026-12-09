@@ -11,6 +11,11 @@ vibenet.db
 vibenet.db-wal
 vibenet.db-shm
 
+# Логи приложения (stdout + rotating-файл из logging_config.py):
+# байты наблюдения, а не код — в коммит не идут.
+vibenet.log
+vibenet.log.*
+
 # Пользовательские файлы: байты, а не код (см. README, «Файлы»)
 static/uploads/
 infra.md

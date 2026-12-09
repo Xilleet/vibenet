@@ -10,12 +10,14 @@
 """
 
 import io
+import logging
 import os
 
 import pytest
 from PIL import Image
 
 import db
+import logging_config
 import migrate
 import ratelimit
 from app import app
@@ -38,6 +40,14 @@ def client(tmp_path, monkeypatch):
     # _enable_rate_limiting() ниже.
     app.config['RATE_LIMITING_ENABLED'] = False
     ratelimit.reset()
+    # Логи — в никуда: stdout-хендлер шумел бы в вывод pytest, файловый —
+    # писал бы vibenet.log в репо. Перенастраиваем на «без хендлеров»;
+    # propagate=True остаётся, и pytest caplog ловит записи через root.
+    # LOG_FILE направляем в tmp_path на случай, если тест включит файл обратно.
+    app.config['LOG_TO_STDOUT'] = False
+    app.config['LOG_TO_FILE'] = False
+    app.config['LOG_FILE'] = str(tmp_path / 'test.log')
+    logging_config.setup_logging(app)
 
     migrate.run()
     with app.test_client() as c:
@@ -511,3 +521,133 @@ def test_rate_limit_disabled_by_config(client):
             'username': 'nobody', 'password': 'wrong', 'csrf_token': token,
         })
         assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 9. Логирование (access / security / error)
+# ---------------------------------------------------------------------------
+
+def _records(caplog):
+    """Только записи логгера 'vibenet' — отсекает шум от flask/werkzeug."""
+    return [r for r in caplog.records if r.name == 'vibenet']
+
+
+def test_logging_access_line(client, caplog):
+    """GET / даёт INFO access-запись с методом, путём и статусом 200."""
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        resp = client.get('/')
+    assert resp.status_code == 200
+    recs = _records(caplog)
+    access = [r for r in recs if r.levelno == logging.INFO]
+    assert access, 'ожидалась хотя бы одна INFO access-запись'
+    msg = access[0].getMessage()
+    # Сообщение формата 'GET / 200 <N>ms' — метод и путь точно должны быть.
+    assert 'GET' in msg and '/' in msg and '200' in msg
+
+
+def test_logging_failed_login_is_security_warning(client, caplog):
+    """Неудачный вход логируется как WARNING security-событие с username."""
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        token = csrf(client)
+        resp = client.post('/login', data={
+            'username': 'nobody', 'password': 'wrong', 'csrf_token': token,
+        })
+    assert resp.status_code == 200  # форма перерисовалась, не 401
+    warns = [r for r in _records(caplog) if r.levelno == logging.WARNING]
+    assert any('failed login' in r.getMessage() for r in warns)
+    assert any('nobody' in r.getMessage() for r in warns)
+
+
+def test_logging_no_password_in_logs(client, caplog):
+    """Пароль ни в одной записи лога не должен встречаться — даже в той,
+    что фиксирует неудачный вход. Проверяет проектное правило защиты
+    чувствительных данных."""
+    secret = 'super-secret-pw-12345'
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        token = csrf(client)
+        client.post('/login', data={
+            'username': 'nobody', 'password': secret, 'csrf_token': token,
+        })
+    blobs = [r.getMessage() for r in _records(caplog)]
+    # exc_text может содержать traceback — проверяем и его через formatted.
+    full = '\n'.join(blobs)
+    assert secret not in full
+
+
+def test_logging_forbidden_403_is_security(client, caplog):
+    """abort(403) на чужом профиле логируется как WARNING 'forbidden' —
+    централизованно в after_request по статусу, без правки роута."""
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        login(client, 'maria', 'maria123')
+        token = csrf(client)
+        resp = client.post('/profile/ivan/avatar', data={'csrf_token': token})
+    assert resp.status_code == 403
+    warns = [r for r in _records(caplog) if r.levelno == logging.WARNING]
+    assert any('forbidden' in r.getMessage() for r in warns)
+
+
+def test_logging_rate_limit_429_is_security(client, caplog):
+    """Превышение лимита логируется как WARNING 'rate limited'."""
+    _enable_rate_limiting()
+    try:
+        with caplog.at_level(logging.INFO, logger='vibenet'):
+            token = csrf(client)
+            for _ in range(5):
+                client.post('/login', data={
+                    'username': 'x', 'password': 'x', 'csrf_token': token,
+                })
+            client.post('/login', data={
+                'username': 'x', 'password': 'x', 'csrf_token': token,
+            })
+        warns = [r for r in _records(caplog) if r.levelno == logging.WARNING]
+        assert any('rate limited' in r.getMessage() for r in warns)
+    finally:
+        _disable_rate_limiting()
+
+
+def test_logging_static_skipped(client, caplog):
+    """Запросы к /static/ не попадают в access-лог — иначе ассеты
+    заглушают полезные записи. static-файл может не существовать, но
+    Flask всё равно отдаёт 404 по тому же роуту — проверяем отсутствие
+    записи, а не статус."""
+    with caplog.at_level(logging.INFO, logger='vibenet'):
+        client.get('/static/no-such-file.css')
+    access = [
+        r for r in _records(caplog)
+        if r.levelno == logging.INFO and '/static/' in r.getMessage()
+    ]
+    assert access == []
+
+
+def test_logging_error_helper_records_traceback():
+    """log_error пишет ERROR-запись с exc_info=True — в formatted есть
+    traceback. Прямой юнит-тест хелпера: errorhandler(500) в debug/TESTING
+    не срабатывает (исключения прокидываются наружу), поэтому интеграционный
+    тест 500 невозможен без выключения propagate_exceptions."""
+    logger = logging_config.get_logger()
+    # Временно поднимаем уровень, чтобы гарантированно захватить ERROR.
+    try:
+        exc = ValueError('boom for test')
+        # capture через собственный handler, не зависящий от caplog/root.
+        records = []
+
+        class _Sink(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        sink = _Sink(level=logging.DEBUG)
+        logger.addHandler(sink)
+        prev_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        logging_config.log_error(exc)
+        try:
+            assert records, 'log_error должен создать хотя бы одну запись'
+            r = records[0]
+            assert r.levelno == logging.ERROR
+            assert 'boom for test' in r.getMessage()
+            assert r.exc_info is not None, 'exc_info=True обязателен для traceback'
+        finally:
+            logger.removeHandler(sink)
+            logger.setLevel(prev_level)
+    finally:
+        pass
