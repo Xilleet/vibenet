@@ -12,10 +12,12 @@
 import io
 import logging
 import os
+import sqlite3
 
 import pytest
 from PIL import Image
 
+import backup
 import db
 import logging_config
 import migrate
@@ -651,3 +653,135 @@ def test_logging_error_helper_records_traceback():
             logger.setLevel(prev_level)
     finally:
         pass
+
+
+# ---------------------------------------------------------------------------
+# 10. Резервное копирование (backup.py)
+# ---------------------------------------------------------------------------
+
+def test_backup_creates_valid_db(client, tmp_path):
+    """create_backup пишет валидный SQLite-файл с теми же таблицами и
+    данными, что в живой БД. Использует Backup API, а не копирование файла."""
+    dest = tmp_path / 'backups'
+    path = backup.create_backup(dest_dir=str(dest), keep=7)
+    assert path.exists()
+    assert path.name.startswith('vibenet-') and path.suffix == '.db'
+
+    # Бэкап открывается read-only и содержит users с тем же числом строк,
+    # что и живая (после migrate.run() в fixture — 3 пользователя).
+    conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    try:
+        live = sqlite3.connect(f'file:{db.DB_PATH}?mode=ro', uri=True)
+        try:
+            b_users = conn.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+            l_users = live.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+        finally:
+            live.close()
+    finally:
+        conn.close()
+    assert b_users == l_users == 3
+
+
+def test_backup_verify_ok_on_fresh_backup(client, tmp_path):
+    """verify свежего бэкапа: integrity='ok', счётчики совпадают, ok=True."""
+    dest = tmp_path / 'backups'
+    path = backup.create_backup(dest_dir=str(dest), keep=7)
+    report = backup.verify_backup(str(path))
+    assert report['integrity'] == 'ok'
+    assert report['ok'] is True
+    assert report['mismatches'] == []
+    # Хотя бы users должен быть сверен с живой БД.
+    assert 'users' in report['counts']
+    b, l = report['counts']['users']
+    assert b == l == 3
+
+
+def test_backup_verify_detects_corruption(client, tmp_path):
+    """verify битого файла: ok=False. Перезапись середины файла (зона
+    страниц, смещение 100 — сразу за 100-байтным заголовком SQLite) ломает
+    b-tree, и файл либо не открывается, либо integrity_check != 'ok'.
+
+    Замечание: дописывание мусора в КОНЕЦ файла SQLite игнорирует (trailing
+    bytes допускаются), поэтому портим именно середину, а не append."""
+    dest = tmp_path / 'backups'
+    path = backup.create_backup(dest_dir=str(dest), keep=7)
+    with open(path, 'r+b') as f:
+        f.seek(100)
+        f.write(b'\x00' * 256)
+    report = backup.verify_backup(str(path))
+    assert report['ok'] is False
+    assert report['integrity'] != 'ok'
+
+
+def test_backup_verify_missing_file(client, tmp_path):
+    """verify несуществующего пути отчитывает ok=False без исключений —
+    CLI должен корректно выходить ненулём, а не падать с traceback."""
+    report = backup.verify_backup(str(tmp_path / 'nope.db'))
+    assert report['ok'] is False
+    assert 'не найден' in report['integrity']
+
+
+def test_backup_rotation_keeps_last_n(client, tmp_path):
+    """После N+2 бэкапов с keep=N остаются ровно N (самые свежие).
+    Имена с микросекундами гарантируют отсутствие коллизий при быстром
+    создании — без этого тест шёл бы в одну секунду и падал."""
+    dest = tmp_path / 'backups'
+    keep = 3
+    for _ in range(keep + 2):
+        backup.create_backup(dest_dir=str(dest), keep=keep)
+    files = sorted(dest.glob('vibenet-*.db'))
+    assert len(files) == keep
+    # Самый свежий (последний по имени) должен существовать.
+    assert files[-1].exists()
+
+
+def test_backup_verify_counts_mismatch_when_live_changes(client, tmp_path):
+    """Если живая БД изменилась после снятия бэкапа, verify ловит
+    расхождение счётчиков. Гарантирует, что сверка не фикция."""
+    dest = tmp_path / 'backups'
+    path = backup.create_backup(dest_dir=str(dest), keep=7)
+
+    # Меняем живую БД: добавляем пользователя напрямую.
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO users (username, full_name, bio, password_hash, created_at) "
+            "VALUES ('extra', 'Extra', '', 'x', '2026-01-01T00:00:00')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = backup.verify_backup(str(path))
+    # integrity бэкапа по-прежнему ok (файл не портили), но счётчик users
+    # разошёлся: бэкап=3, живая=4.
+    assert report['integrity'] == 'ok'
+    assert report['ok'] is False
+    assert 'users' in report['mismatches']
+    b, l = report['counts']['users']
+    assert b == 3 and l == 4
+
+
+def test_backup_cli_verify_returns_nonzero_on_corruption(client, tmp_path):
+    """CLI `python backup.py verify <broken>` выходит ненулём — cron/
+    скрипты мониторинга могут ориентировать на exit code."""
+    import backup as backup_mod
+    dest = tmp_path / 'backups'
+    path = backup_mod.create_backup(dest_dir=str(dest), keep=7)
+    with open(path, 'r+b') as f:
+        f.seek(100)
+        f.write(b'\x00' * 256)
+    rc = backup_mod.main(['verify', str(path)])
+    assert rc != 0
+
+
+def test_backup_cli_backup_default_subcommand(client, tmp_path, capsys):
+    """`python backup.py` без подкоманды создаёт бэкап (default=backup)."""
+    import backup as backup_mod
+    dest = tmp_path / 'bk'
+    rc = backup_mod.main(['--dest', str(dest), '--keep', '5'])
+    assert rc is None or rc == 0  # _cmd_backup не возвращает код → None
+    files = list(dest.glob('vibenet-*.db'))
+    assert len(files) == 1
+    out = capsys.readouterr().out
+    assert 'бэкап создан' in out

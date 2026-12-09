@@ -16,6 +16,11 @@ vibenet.db-shm
 vibenet.log
 vibenet.log.*
 
+# Бэкапы SQLite (скрипт backup.py кладёт их в backups/ рядом с приложением):
+# данные, а не код; в коммит не идут. Путь можно переопределить через
+# VIBENET_BACKUP_DIR или --dest.
+backups/
+
 # Пользовательские файлы: байты, а не код (см. README, «Файлы»)
 static/uploads/
 infra.md
