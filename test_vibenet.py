@@ -17,6 +17,7 @@ from PIL import Image
 
 import db
 import migrate
+import ratelimit
 from app import app
 
 
@@ -30,10 +31,29 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(db, 'DB_PATH', str(test_db))
     monkeypatch.setattr(app, 'static_folder', str(test_static))
     app.config['TESTING'] = True
+    # По умолчанию лимитинг выключен: многие существующие тесты намеренно
+    # делают несколько POST подряд к одному эндпоинту (например, 5 попыток
+    # /register в test_register_username_validation) и не должны упираться
+    # в лимит. Тесты самого лимиттера явно включают его через
+    # _enable_rate_limiting() ниже.
+    app.config['RATE_LIMITING_ENABLED'] = False
+    ratelimit.reset()
 
     migrate.run()
     with app.test_client() as c:
         yield c
+
+
+def _enable_rate_limiting():
+    """Включает лимитинг и чистит store — для тестов самого rate limiter."""
+    app.config['RATE_LIMITING_ENABLED'] = True
+    ratelimit.reset()
+
+
+def _disable_rate_limiting():
+    """Возвращает дефолт тестового fixture: лимитинг выключен."""
+    app.config['RATE_LIMITING_ENABLED'] = False
+    ratelimit.reset()
 
 
 def csrf(client):
@@ -393,3 +413,101 @@ def test_pin_post_and_oob_friends_count(client):
 
     # Удаление закреплённого поста проходит чисто без ошибки FOREIGN KEY
     assert client.post('/post/1/delete', data={'csrf_token': token}).status_code in (200, 302)
+
+
+# ---------------------------------------------------------------------------
+# 8. Rate limiting
+# ---------------------------------------------------------------------------
+
+def test_rate_limit_login_blocks_after_5(client):
+    """6-я попытка /login в пределах 60с отбивается 429 с Retry-After.
+
+    Сбалансированный профиль: auth_login = 5/60с + 20/300с. Первые пять
+    запросов проходят (форма с ошибкой 'Неверный логин или пароль', 200),
+    шестой — 429."""
+    _enable_rate_limiting()
+    try:
+        token = csrf(client)
+        for _ in range(5):
+            resp = client.post('/login', data={
+                'username': 'nobody', 'password': 'wrong', 'csrf_token': token,
+            })
+            assert resp.status_code == 200
+        resp = client.post('/login', data={
+            'username': 'nobody', 'password': 'wrong', 'csrf_token': token,
+        })
+        assert resp.status_code == 429
+        assert 'Retry-After' in resp.headers
+        assert int(resp.headers['Retry-After']) >= 1
+    finally:
+        _disable_rate_limiting()
+
+
+def test_rate_limit_register_blocks_after_3(client):
+    """4-я попытка /register в пределах 60с отбивается 429 (лимит 3/60с)."""
+    _enable_rate_limiting()
+    try:
+        token = csrf(client)
+        for i in range(3):
+            client.post('/register', data={
+                'username': f'taken_{i}', 'full_name': 'X', 'password': '1234',
+                'csrf_token': token,
+            })
+        resp = client.post('/register', data={
+            'username': 'taken_99', 'full_name': 'X', 'password': '1234',
+            'csrf_token': token,
+        })
+        assert resp.status_code == 429
+    finally:
+        _disable_rate_limiting()
+
+
+def test_rate_limit_write_blocks_after_10(client):
+    """11-й write-запрос (/post/<id>/like) в пределах 60с отбивается 429.
+
+    auth_login и write — независимые группы, поэтому вход логином (1 POST
+    /login) не расходует write-бюджет, и 10 лайков проходят чисто."""
+    _enable_rate_limiting()
+    try:
+        login(client, 'ivan', 'ivan123')
+        token = csrf(client)
+        for _ in range(10):
+            resp = client.post('/post/1/like', data={'csrf_token': token})
+            assert resp.status_code == 200
+        resp = client.post('/post/1/like', data={'csrf_token': token})
+        assert resp.status_code == 429
+        assert 'Retry-After' in resp.headers
+    finally:
+        _disable_rate_limiting()
+
+
+def test_rate_limit_htmx_body_is_human_text(client):
+    """При превышении лимита HTMX-ответ содержит понятный русский текст,
+    а не пустое тело или стек-трейс — он подставится в target-элемент."""
+    _enable_rate_limiting()
+    try:
+        token = csrf(client)
+        for _ in range(5):
+            client.post('/login', data={
+                'username': 'x', 'password': 'x', 'csrf_token': token,
+            })
+        resp = client.post('/login', data={
+            'username': 'x', 'password': 'x', 'csrf_token': token,
+        }, headers={'HX-Request': 'true'})
+        assert resp.status_code == 429
+        assert 'Слишком много запросов' in resp.get_data(as_text=True)
+    finally:
+        _disable_rate_limiting()
+
+
+def test_rate_limit_disabled_by_config(client):
+    """При RATE_LIMITING_ENABLED=False лимит не срабатывает — 20 запросов
+    к /login подряд проходят. Это гарантирует, что обычные тесты не
+    ломаются от включённого глобально лимита."""
+    _disable_rate_limiting()
+    token = csrf(client)
+    for _ in range(20):
+        resp = client.post('/login', data={
+            'username': 'nobody', 'password': 'wrong', 'csrf_token': token,
+        })
+        assert resp.status_code == 200

@@ -30,6 +30,7 @@ from datetime import datetime
 
 from flask import (
     Flask,
+    Response,
     abort,
     flash,
     g,
@@ -44,6 +45,18 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from db import close_db, get_db
 from migrate import run as run_migrations
+from ratelimit import (
+    check as rl_check,
+)
+from ratelimit import (
+    cleanup as rl_cleanup,
+)
+from ratelimit import (
+    group_for_endpoint as rl_group_for_endpoint,
+)
+from ratelimit import (
+    is_enabled as rl_is_enabled,
+)
 
 app = Flask(__name__)
 
@@ -254,6 +267,53 @@ def chat_day_filter(iso_str):
     if d.year != today.year:
         return f'{d.day} {month} {d.year}'
     return f'{d.day} {month}'
+
+# ---------------------------------------------------------------------------
+# Rate limiting
+# ---------------------------------------------------------------------------
+
+@app.before_request
+def rate_limit_protect():
+    """Ограничение частоты запросов: отбивает brute-force и спам кодом 429.
+
+    Применяется только к POST на auth- и write-эндпоинтах (полный список —
+    в ratelimit.ENDPOINT_GROUPS). Ключ — IP клиента (request.remote_addr);
+    за NAT один IP на много людей, поэтому лимиты сбалансированные, не
+    жёсткие. Подробности и лимиты — в ratelimit.py.
+
+    Зарегистрирован ПЕРЕД csrf_protect: хотим считать ВСЕ попытки входа
+    (включая те, что пришли без валидного CSRF), иначе брутфорсер мог бы
+    обходить лимит, намеренно портя токен. 429 отдаётся с заголовком
+    Retry-After и коротким текстом — он читается и в браузере, и в
+    HTMX-target (последний подставит текст в целевой элемент).
+
+    Отключается через app.config['RATE_LIMITING_ENABLED'] = False —
+    используется в тестах, которые намеренно шумят одним эндпоинтом."""
+    if not rl_is_enabled():
+        return None
+    if request.method != 'POST':
+        return None
+    group = rl_group_for_endpoint(request.endpoint)
+    if not group:
+        return None
+
+    key = request.remote_addr or 'unknown'
+    allowed, retry_after = rl_check(group, key)
+    if allowed:
+        return None
+
+    resp = Response('Слишком много запросов. Подождите немного.', status=429)
+    resp.headers['Retry-After'] = str(retry_after)
+    return resp
+
+
+@app.after_request
+def rate_limit_cleanup(response):
+    """Подчищает протухшие бакеты limiter'а, чтобы in-memory store не рос
+    бесконечно. Дёшев и безопасен для не-лимитируемых запросов тоже."""
+    rl_cleanup()
+    return response
+
 
 # ---------------------------------------------------------------------------
 # CSRF-защита
