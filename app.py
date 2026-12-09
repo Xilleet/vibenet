@@ -148,7 +148,29 @@ ALLOWED_AVATAR_EXTS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 MAX_AVATAR_BYTES = 2 * 1024 * 1024   # 2 МБ на файл
 AVATAR_SIZE = 256                    # центр-кроп до 256x256 JPEG
 MAX_POST_IMAGE_BYTES = 4 * 1024 * 1024  # 4 МБ на картинку поста
-POST_IMAGE_MAX_SIDE = 1200  
+POST_IMAGE_MAX_SIDE = 1200
+
+# Политика паролей при регистрации. Минимум 8 символов (было 4),
+# запрет совпадения с никнеймом и блок-лист распространённых паролей.
+# Вместе с rate limit на /login (5/60с + 20/300с) это сдерживает брутфорс.
+MIN_PASSWORD_LEN = 8
+COMMON_PASSWORDS = {
+    'password', 'password1', 'password123', '12345678', '123456789',
+    'qwerty123', '11111111', '00000000', 'abc12345', 'iloveyou',
+    'sunshine', 'admin123', 'letmein', 'welcome', 'monkey', 'football',
+    'passw0rd', '1q2w3e4r',
+}
+
+# SEC-09: зарезервированные никнеймы — нельзя зарегистрировать, чтобы не
+# выдавать себя за администрацию/служебные аккаунты (антиимперсонификация).
+# Перечисление занятых ников через «никнейм уже занят» оставлено для UX
+# регистрации; /login отвечает единым «Неверный логин или пароль» (без
+# перечисления), а rate limit на /register (3/60с) капсит массовый перебор.
+RESERVED_USERNAMES = {
+    'admin', 'administrator', 'root', 'system', 'sys', 'support', 'help',
+    'vibenet', 'moderator', 'mod', 'staff', 'official', 'security',
+    'noreply', 'no-reply', 'info', 'contact', 'team', 'api', 'null',
+}
 
 MAX_COVER_BYTES = 4 * 1024 * 1024       # 4 МБ на обложку
 COVER_WIDTH = 1200
@@ -2189,7 +2211,8 @@ def _notify(conn, user_id, actor_id, kind, post_id=None):
 def post_detail(post_id):
     """Отдельная страница одного поста (удобно для переходов из уведомлений)."""
     viewer_id = current_user()['id'] if current_user() else 0
-    post = get_db().execute('''
+    conn = get_db()
+    post = conn.execute('''
         SELECT posts.*, users.username, users.full_name, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
@@ -2207,6 +2230,11 @@ def post_detail(post_id):
     ''', (viewer_id, viewer_id, post_id)).fetchone()
     if not post:
         abort(404)
+    # Блокировка скрывает контент. Лента уже фильтрует посты
+    # заблокированных, но прямая ссылка /post/<id> обходила фильтр —
+    # закрываем этот путь. is_blocked проверяет оба направления.
+    if is_blocked(conn, viewer_id, post['user_id']):
+        abort(403)
     return render_template('post_detail.html', post=post)
 
 
@@ -2427,9 +2455,26 @@ def register():
                 'register.html',
                 error='Никнейм: 3–30 символов, только латиница, цифры и _',
             )
-        if len(password) < 4:
+        # Зарезервированные никнеймы (admin/support/...) недоступны.
+        if username in RESERVED_USERNAMES:
             return render_template(
-                'register.html', error='Пароль минимум 4 символа'
+                'register.html', error='Этот никнейм недоступен'
+            )
+        # Политика паролей — длина, совпадение с ником, частые пароли.
+        if len(password) < MIN_PASSWORD_LEN:
+            return render_template(
+                'register.html',
+                error=f'Пароль минимум {MIN_PASSWORD_LEN} символов'
+            )
+        if password.lower() == username:
+            return render_template(
+                'register.html',
+                error='Пароль не должен совпадать с никнеймом'
+            )
+        if password.lower() in COMMON_PASSWORDS:
+            return render_template(
+                'register.html',
+                error='Этот пароль слишком распространён — выберите надёжнее'
             )
 
         conn = get_db()

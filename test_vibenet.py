@@ -139,7 +139,7 @@ def test_register_username_validation(client):
     resp = client.post('/register', data={
         'username': 'new_user_1',
         'full_name': 'Новый Юзер',
-        'password': 'secret',
+        'password': 'secret123',
         'csrf_token': token,
     }, follow_redirects=True)
     assert resp.status_code == 200
@@ -467,11 +467,11 @@ def test_rate_limit_register_blocks_after_3(client):
         token = csrf(client)
         for i in range(3):
             client.post('/register', data={
-                'username': f'taken_{i}', 'full_name': 'X', 'password': '1234',
+                'username': f'taken_{i}', 'full_name': 'X', 'password': 'testpass1',
                 'csrf_token': token,
             })
         resp = client.post('/register', data={
-            'username': 'taken_99', 'full_name': 'X', 'password': '1234',
+            'username': 'taken_99', 'full_name': 'X', 'password': 'testpass1',
             'csrf_token': token,
         })
         assert resp.status_code == 429
@@ -1294,6 +1294,83 @@ def test_pil_decompression_bomb_limit():
     """PIL-лимит на пиксели выставлен (защита от decompression-bomb DoS)."""
     from PIL import Image
     assert Image.MAX_IMAGE_PIXELS <= 25_000_000
+
+
+# ---------------------------------------------------------------------------
+# 19. Приватность блокировки + защита регистрации
+# ---------------------------------------------------------------------------
+
+def test_blocked_user_cannot_view_post_directly(client):
+    """SEC-08: после блокировки прямая ссылка /post/<id> даёт 403.
+    Раньше лента скрывала посты заблокированных, но /post/<id> обходил фильтр."""
+    conn = db.connect_db()
+    row = conn.execute("SELECT id FROM posts WHERE user_id = 2 LIMIT 1").fetchone()
+    conn.close()
+    assert row, 'у Марии (user_id=2) должен быть пост в seed'
+    post_id = row['id']
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    # до блокировки Иван видит пост Марии
+    assert client.get(f'/post/{post_id}').status_code == 200
+    # Иван блокирует Марию
+    client.post('/block/maria', data={'csrf_token': token}, follow_redirects=True)
+    # после блокировки прямая ссылка на пост Марии — 403 (раньше было 200)
+    assert client.get(f'/post/{post_id}').status_code == 403
+
+
+def test_register_rejects_reserved_username(client):
+    """SEC-09: зарезервированные никнеймы (admin/support/vibenet/...) не регистрируются."""
+    token = csrf(client)
+    for nick in ('admin', 'support', 'vibenet', 'root', 'system'):
+        resp = client.post('/register', data={
+            'username': nick, 'full_name': 'X',
+            'password': 'testpass1', 'csrf_token': token,
+        })
+        assert resp.status_code == 200
+        assert 'недоступен' in resp.get_data(as_text=True)
+
+
+def test_register_rejects_short_password(client):
+    """SEC-10: пароль короче 8 символов отклоняется."""
+    token = csrf(client)
+    resp = client.post('/register', data={
+        'username': 'newuser_a', 'full_name': 'X',
+        'password': 'short7', 'csrf_token': token,   # 6 символов
+    })
+    assert 'минимум 8' in resp.get_data(as_text=True)
+
+
+def test_register_rejects_common_password(client):
+    """SEC-10: распространённые пароли отклоняются."""
+    token = csrf(client)
+    for pw in ('password', '12345678', 'qwerty123', 'iloveyou'):
+        resp = client.post('/register', data={
+            'username': 'newuser_b', 'full_name': 'X',
+            'password': pw, 'csrf_token': token,
+        })
+        assert 'распространён' in resp.get_data(as_text=True)
+
+
+def test_register_rejects_password_equal_username(client):
+    """SEC-10: пароль, совпадающий с никнеймом, отклоняется."""
+    token = csrf(client)
+    resp = client.post('/register', data={
+        'username': 'samepass', 'full_name': 'X',
+        'password': 'samepass', 'csrf_token': token,
+    })
+    assert 'совпадать с никнеймом' in resp.get_data(as_text=True)
+
+
+def test_register_accepts_strong_password(client):
+    """SEC-10: надёжный пароль (8+, не частый, не ник) регистрируется нормально."""
+    token = csrf(client)
+    resp = client.post('/register', data={
+        'username': 'good_user_7', 'full_name': 'Хороший Юзер',
+        'password': 's3cur3P@ss!', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Хороший Юзер' in resp.get_data(as_text=True)
 
 
 # ---------------------------------------------------------------------------
