@@ -354,6 +354,32 @@
         {% endif %}
     </main>
 
+    {% block footer %}
+    {# Сайт-футер: бренд + тэглайн + © + реальные ссылки. Полная политика
+       (О сайте / Помощь / Правила / Условия / Политика конфиденциальности)
+       добавится, когда одноимённые статические страницы будут созданы —
+       пока ссылок на несуществующие страницы не даём. pb-24 на мобиле
+       очищает фиксированную нижнюю навигацию (show_sidebar). #}
+    <footer class="max-w-5xl mx-auto px-4 pt-8 pb-24 md:pb-10 mt-2 border-t border-gray-100">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+                <a href="{{ url_for('feed') }}"
+                   class="text-base font-semibold text-gray-900 hover:text-[#0077FF] transition">VibeNet</a>
+                <p class="mt-1 text-xs text-gray-500">социальная сеть для живого общения</p>
+            </div>
+            <div class="flex flex-col sm:items-end gap-2">
+                {% if current_user %}
+                <nav class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500">
+                    <a href="{{ url_for('settings_privacy') }}"
+                       class="hover:text-[#0077FF] transition">Настройки приватности</a>
+                </nav>
+                {% endif %}
+                <p class="text-xs text-gray-400">© 2026 VibeNet</p>
+            </div>
+        </div>
+    </footer>
+    {% endblock %}
+
     {% if show_sidebar %}
     <!-- Нижняя панель навигации на телефонах (< md) -->
     <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-gray-200 flex items-center justify-around h-14 text-[10px]">

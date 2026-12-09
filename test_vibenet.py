@@ -1660,6 +1660,45 @@ def test_settings_privacy_invalid_value_falls_back(client):
 
 
 # ---------------------------------------------------------------------------
+# 22. UX: сайт-футер (brand + тэглайн + © + ссылка на настройки приватности)
+# ---------------------------------------------------------------------------
+
+def test_footer_present_on_feed(client):
+    """Футер есть на ленте: тэглайн и © 2026."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/')
+    html = resp.get_data(as_text=True)
+    assert 'социальная сеть для живого общения' in html
+    assert '© 2026 VibeNet' in html
+
+
+def test_footer_privacy_link_for_logged_in(client):
+    """Залогиненный видит в футере ссылку на /settings/privacy."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/')
+    html = resp.get_data(as_text=True)
+    assert 'Настройки приватности' in html
+    assert '/settings/privacy' in html
+
+
+def test_footer_no_privacy_link_for_anon(client):
+    """Аноним (на /login) футер видит, но ссылки на /settings/privacy нет."""
+    resp = client.get('/login')
+    html = resp.get_data(as_text=True)
+    assert '© 2026 VibeNet' in html
+    assert 'Настройки приватности' not in html
+
+
+def test_footer_suppressed_on_chat(client):
+    """На странице чата футер suppress'нут (пустой block footer)."""
+    login(client, 'maria', 'maria123')
+    resp = client.get('/messages/ivan')
+    html = resp.get_data(as_text=True)
+    assert 'социальная сеть для живого общения' not in html
+    assert '© 2026 VibeNet' not in html
+
+
+# ---------------------------------------------------------------------------
 # 16. Форма аватара (rect/circle/squircle) и миниатюры
 # ---------------------------------------------------------------------------
 
