@@ -57,6 +57,10 @@
         <div class="p-3 border-t border-gray-100 text-center text-xs text-red-500 bg-red-50/50">
             Общение невозможно: один из собеседников ограничен в доступе.
         </div>
+        {% elif not can_dm %}
+        <div class="p-3 border-t border-gray-100 text-center text-xs text-gray-500 bg-gray-50">
+            Этот пользователь ограничил круг лиц, которые могут писать ему личные сообщения.
+        </div>
         {% else %}
         <form hx-post="{{ url_for('chat', username=partner.username) }}"
               hx-target="#chat-thread"

@@ -186,6 +186,21 @@ REPORT_REASONS = (
     'Другое',
 )
 
+# Настройки приватности. PRIVACY_OPTIONS —
+# общий список значений для select в /settings/privacy (значение → подпись).
+# 'everyone' по умолчанию сохраняет текущее поведение. PRIVACY_FIELDS —
+# какие колонки на users редактируются на странице (колонка → заголовок).
+# Полная модель приватности (онлайн, комментарии, фото, упоминания) — еще не реализована.
+PRIVACY_OPTIONS = (
+    ('everyone', 'Все пользователи'),
+    ('friends', 'Только друзья'),
+    ('nobody', 'Никто'),
+)
+PRIVACY_FIELDS = {
+    'privacy_dm': 'Кто может отправлять вам личные сообщения',
+    'privacy_friends_list': 'Кто видит список ваших друзей',
+}
+
 MAX_COVER_BYTES = 4 * 1024 * 1024       # 4 МБ на обложку
 COVER_WIDTH = 1200
 COVER_HEIGHT = 360            # сжимаем длинную сторону до 1200px
@@ -276,6 +291,29 @@ def friendship_state(conn, viewer_id, other_id):
     if row['status'] == 'accepted':
         return 'friends'
     return 'outgoing' if row['requester_id'] == viewer_id else 'incoming'
+
+
+def privacy_allows(conn, viewer_id, owner_id, setting):
+    """Решает, может ли viewer видеть объект/взаимодействовать с owner,
+    исходя из значения privacy-настройки setting:
+
+      'everyone' — кто угодно;
+      'friends'  — только принятые друзья (friendship_state == 'friends');
+      'nobody'   — никто, кроме самого владельца.
+
+    Владелец всегда разрешён себе (viewer_id == owner_id → True).
+    Неизвестное/пустое значение мягко трактуется как 'everyone' — чтобы
+    сбой или старая строка без колонки не закрыли доступ случайно."""
+    if viewer_id == owner_id:
+        return True
+    if not setting or setting == 'everyone':
+        return True
+    if setting == 'nobody':
+        return False
+    if setting == 'friends':
+        return friendship_state(conn, viewer_id, owner_id) == 'friends'
+    return True
+
 
 def _nav_counts(user_id):
     """Одним SQL-запросом забирает 3 счётчика для левого меню."""
@@ -1715,6 +1753,39 @@ def profile_status(username):
     )
 
 
+@app.route('/settings/privacy', methods=['GET', 'POST'])
+def settings_privacy():
+    """Настройки приватности: кто может
+    писать ЛС и кто видит список друзей. Полная модель приватности
+    (онлайн, комментарии, фото, упоминания) — позже; 
+    Пока здесь первые два параметра + инфраструктура (колонки 022, хелпер
+    privacy_allows, эта страница). PRG: после сохранения — ?done=1."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    conn = get_db()
+    if request.method == 'POST':
+        valid = dict(PRIVACY_OPTIONS)
+        new = {
+            f: (request.form.get(f, '').strip() if request.form.get(f, '').strip() in valid else 'everyone')
+            for f in PRIVACY_FIELDS
+        }
+        conn.execute(
+            'UPDATE users SET privacy_dm = ?, privacy_friends_list = ? WHERE id = ?',
+            (new['privacy_dm'], new['privacy_friends_list'], user['id']),
+        )
+        conn.commit()
+        return redirect(url_for('settings_privacy', done='1'))
+    row = conn.execute(
+        'SELECT privacy_dm, privacy_friends_list FROM users WHERE id = ?',
+        (user['id'],),
+    ).fetchone()
+    return render_template(
+        'settings_privacy.html', fields=PRIVACY_FIELDS, options=PRIVACY_OPTIONS,
+        values=row, done=request.args.get('done') == '1',
+    )
+
+
 # Редактируемые поля блока «Подробная информация». Ключ field
 # прошит в этом словаре, поэтому подстановка {field} в SQL ниже безопасна —
 # пользовательский ввод туда не попадает, только значения из whitelist.
@@ -2044,6 +2115,14 @@ def friends_list(username):
 
     me = current_user()
     is_owner = bool(me and me['id'] == p_user['id'])
+    # Если владелец скрыл список друзей настройкой
+    # приватности — не отдаём его не-друзьям (сам владелец видит всегда).
+    viewer_id = me['id'] if me else 0
+    friends_hidden = (not is_owner) and not privacy_allows(
+        conn, viewer_id, p_user['id'],
+        p_user['privacy_friends_list'] or 'everyone')
+    if friends_hidden:
+        friends = []
 
     incoming = []
     if is_owner:
@@ -2058,7 +2137,7 @@ def friends_list(username):
 
     return render_template(
         'friends.html', p_user=p_user, friends=friends,
-        incoming=incoming, is_owner=is_owner,
+        incoming=incoming, is_owner=is_owner, friends_hidden=friends_hidden,
     )
 
 @app.route('/block/<username>', methods=['POST'])
@@ -2438,9 +2517,12 @@ def chat(username):
         return redirect(url_for('messages_inbox'))
 
     is_chat_blocked = is_blocked(conn, user['id'], partner['id'])
+    # Получатель мог ограничить круг лиц, которые могут писать ему ЛС.
+    can_dm = privacy_allows(
+        conn, user['id'], partner['id'], partner['privacy_dm'] or 'everyone')
 
     if request.method == 'POST':
-        if is_chat_blocked:
+        if is_chat_blocked or not can_dm:
             abort(403)
         content = request.form.get('content', '').strip()
         reply_to_id = request.form.get('reply_to_id', type=int)
@@ -2496,7 +2578,7 @@ def chat(username):
     dialogs = _get_dialogs(conn, user['id'])
     return render_template(
         'messages.html', dialogs=dialogs, partner=partner, thread=thread,
-        is_chat_blocked=is_chat_blocked,
+        is_chat_blocked=is_chat_blocked, can_dm=can_dm,
     )
 
 

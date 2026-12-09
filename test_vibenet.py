@@ -1513,6 +1513,153 @@ def test_report_get_shows_form(client):
 
 
 # ---------------------------------------------------------------------------
+# 21. Настройки приватности v1
+#     (кто может писать ЛС + кто видит список друзей)
+# ---------------------------------------------------------------------------
+
+def _set_privacy(username, dm='everyone', friends_list='everyone'):
+    """Ставит privacy-настройки пользователю прямо в тестовой БД."""
+    conn = db.connect_db()
+    conn.execute(
+        'UPDATE users SET privacy_dm = ?, privacy_friends_list = ? '
+        'WHERE username = ?',
+        (dm, friends_list, username),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_dm_friends_only_blocks_stranger(client):
+    """SAFE-05: privacy_dm='friends' — не-друг получает 403, сообщение не сохраняется."""
+    _set_privacy('ivan', dm='friends')
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'привет', 'csrf_token': token,
+    })
+    assert resp.status_code == 403
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM messages WHERE sender_id=2 AND receiver_id=1'
+    ).fetchone()['c']
+    conn.close()
+    assert n == 0
+
+
+def test_dm_friends_only_allows_friend(client):
+    """SAFE-05: privacy_dm='friends' — принятый друг может писать."""
+    _make_friends('maria', 'ivan')
+    _set_privacy('ivan', dm='friends')
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'привет', 'csrf_token': token,
+    })
+    assert resp.status_code in (200, 302)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM messages WHERE sender_id=2 AND receiver_id=1'
+    ).fetchone()['c']
+    conn.close()
+    assert n == 1
+
+
+def test_dm_default_everyone_allows_stranger(client):
+    """По умолчанию (everyone) ЛС от не-друга проходят — поведение не сломано."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'привет', 'csrf_token': token,
+    })
+    assert resp.status_code in (200, 302)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM messages WHERE sender_id=2 AND receiver_id=1'
+    ).fetchone()['c']
+    conn.close()
+    assert n == 1
+
+
+def test_dm_get_shows_notice_when_restricted(client):
+    """GET /messages/<u>: privacy_dm='nobody' — уведомление и нет поля ввода."""
+    _set_privacy('ivan', dm='nobody')
+    login(client, 'maria', 'maria123')
+    resp = client.get('/messages/ivan')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'ограничил круг лиц' in html
+    assert 'chat-input' not in html
+
+
+def test_friends_list_hidden_from_stranger(client):
+    """SAFE-11/PROF-11: privacy_friends_list='nobody' скрывает список от не-друга."""
+    _set_privacy('ivan', friends_list='nobody')
+    login(client, 'maria', 'maria123')
+    resp = client.get('/friends/ivan')
+    assert resp.status_code == 200
+    assert 'скрыт настройками приватности' in resp.get_data(as_text=True)
+
+
+def test_friends_list_visible_to_owner(client):
+    """Владелец видит свой список друзей всегда, даже при privacy='nobody'."""
+    _set_privacy('ivan', friends_list='nobody')
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/friends/ivan')
+    assert 'скрыт настройками приватности' not in resp.get_data(as_text=True)
+
+
+def test_friends_list_friends_only_visible_to_friend(client):
+    """privacy_friends_list='friends' — друг видит список, не-друг нет."""
+    _make_friends('maria', 'ivan')
+    _set_privacy('ivan', friends_list='friends')
+    login(client, 'maria', 'maria123')
+    resp = client.get('/friends/ivan')
+    assert 'скрыт настройками приватности' not in resp.get_data(as_text=True)
+
+
+def test_settings_privacy_save_and_persist(client):
+    """/settings/privacy сохраняет обе настройки (PRG → done)."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/settings/privacy', data={
+        'privacy_dm': 'friends', 'privacy_friends_list': 'nobody',
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Настройки сохранены' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT privacy_dm, privacy_friends_list FROM users WHERE username='ivan'"
+    ).fetchone()
+    conn.close()
+    assert row['privacy_dm'] == 'friends'
+    assert row['privacy_friends_list'] == 'nobody'
+
+
+def test_settings_privacy_requires_auth(client):
+    """Аноним → редирект на /login."""
+    resp = client.get('/settings/privacy')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_settings_privacy_invalid_value_falls_back(client):
+    """Неверное значение формы мягко падает в 'everyone'."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/settings/privacy', data={
+        'privacy_dm': 'кто-то', 'privacy_friends_list': 'nobody',
+        'csrf_token': token,
+    }, follow_redirects=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT privacy_dm FROM users WHERE username='ivan'"
+    ).fetchone()
+    conn.close()
+    assert row['privacy_dm'] == 'everyone'
+
+
+# ---------------------------------------------------------------------------
 # 16. Форма аватара (rect/circle/squircle) и миниатюры
 # ---------------------------------------------------------------------------
 

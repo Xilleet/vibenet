@@ -11,10 +11,16 @@
                class="text-xs text-[#0077FF] hover:underline">&larr; к профилю {{ p_user.full_name }}</a>
         </div>
         {# Слово согласовано фильтром plural: 1 друг / 2 друга / 5 друзей #}
+        {% if friends_hidden %}
+        <p class="text-sm text-gray-500 mb-4">
+            Список друзей скрыт настройками приватности.
+        </p>
+        {% else %}
         <p class="text-xs text-gray-500 mb-4">
             {{ friends|length }} {{ friends|length|plural('друг', 'друга', 'друзей') }}
             у {{ p_user.full_name }}
         </p>
+        {% endif %}
 
         {% if is_owner and incoming %}
         {# Входящие заявки видит ТОЛЬКО владелец страницы. Действия здесь —
@@ -53,9 +59,10 @@
         </div>
         {% endif %}
 
-        {# Список принятых дружб виден всем, как и профили. Дружба хранится
-           одной строкой, «друг» здесь — вторая её сторона (CASE в JOIN
-           роута friends_list). #}
+        {# Список принятых дружб. Дружба хранится одной строкой, «друг» здесь —
+           вторая её сторона (CASE в JOIN роута friends_list). Виден только
+           если позволяет privacy_friends_list владельца. #}
+        {% if not friends_hidden %}
         <div class="divide-y divide-gray-100">
             {% for f in friends %}
             {% set online = f.last_seen_at|is_online %}
@@ -87,6 +94,7 @@
             <p class="text-sm text-gray-500 text-center py-4">Друзей пока нет.</p>
             {% endfor %}
         </div>
+        {% endif %}
     </section>
 </div>
 {% endblock %}
