@@ -883,11 +883,18 @@ def create_post():
 
     if content or image_path:
         conn = get_db()
+        # Чекбокс «Разрешить комментарии». HTML-форма отправляет
+        # 'on' когда чекбокс отмечен, и ничего когда снят. Сервер сводит к
+        # 1/0: всё, что не пришло явно или не равно 'on'/'1'/'true' → 0.
+        # Это единственный источник правды — отключить комментарии минуя
+        # форму можно только через БД, что эквивалентно admin-действию.
+        raw = request.form.get('comments_enabled', '')
+        comments_enabled = 1 if raw in ('on', '1', 'true', 'yes') else 0
         conn.execute(
-            'INSERT INTO posts (user_id, content, image_path, created_at) '
-            'VALUES (?, ?, ?, ?)',
+            'INSERT INTO posts (user_id, content, image_path, created_at, '
+            'comments_enabled) VALUES (?, ?, ?, ?, ?)',
             (user['id'], content, image_path,
-             datetime.now().isoformat(timespec='seconds'))
+             datetime.now().isoformat(timespec='seconds'), comments_enabled)
         )
         conn.commit()
     return redirect(back_url)
@@ -927,8 +934,13 @@ def edit_post(post_id):
                 '_post_edit.html', post=post, content=content,
                 error='Пост без картинки не может быть пустым',
             )
+        # SAFE-07: чекбокс «Разрешить комментарии» в inline-редакторе —
+        # тот же control surface, что и текст. Сводим к 1/0 как в create_post.
+        raw = request.form.get('comments_enabled', '')
+        comments_enabled = 1 if raw in ('on', '1', 'true', 'yes') else 0
         conn.execute(
-            'UPDATE posts SET content = ? WHERE id = ?', (content, post_id)
+            'UPDATE posts SET content = ?, comments_enabled = ? WHERE id = ?',
+            (content, comments_enabled, post_id),
         )
         conn.commit()
         post = conn.execute(
@@ -1270,7 +1282,8 @@ def post_comments(post_id):
     сверху вниз естественно."""
     conn = get_db()
     post = conn.execute(
-        'SELECT id, user_id FROM posts WHERE id = ?', (post_id,)
+        'SELECT id, user_id, comments_enabled FROM posts WHERE id = ?',
+        (post_id,),
     ).fetchone()
     if not post:
         abort(404)
@@ -1283,7 +1296,8 @@ def post_comments(post_id):
         ).fetchone()[0]
         return render_template(
             '_comments_toggle.html',
-            post={'id': post_id, 'comment_count': comment_count},
+            post={'id': post_id, 'comment_count': comment_count,
+                  'comments_enabled': post['comments_enabled']},
         )
 
     error = None
@@ -1296,19 +1310,26 @@ def post_comments(post_id):
         if is_blocked(conn, user['id'], post['user_id']):
             abort(403)
 
-        content = request.form.get('content', '').strip()
-        if len(content) > COMMENTS_MAX_LEN:
-            error = f'Комментарий слишком длинный (максимум {COMMENTS_MAX_LEN} символов)'
-        elif content:
-            conn.execute(
-                'INSERT INTO comments (user_id, post_id, content, created_at) '
-                'VALUES (?, ?, ?, ?)',
-                (user['id'], post_id, content,
-                 datetime.now().isoformat(timespec='seconds'))
-            )
-            _notify(conn, post['user_id'], user['id'], 'comment', post_id)
-            conn.commit()
-        # пустой content молча пропускается — как и в create_post
+        # Eсли автор выключил комментарии, сервер не вставляет
+        # новый — даже при crafted POST без формы. Возвращаем ветку с
+        # ошибкой (как при превышении длины), чтобы HTMX-свайп показал
+        # причину. Существующие комментарии остаются видимыми ниже.
+        if not post['comments_enabled']:
+            error = 'Автор отключил комментарии к этому посту'
+        else:
+            content = request.form.get('content', '').strip()
+            if len(content) > COMMENTS_MAX_LEN:
+                error = f'Комментарий слишком длинный (максимум {COMMENTS_MAX_LEN} символов)'
+            elif content:
+                conn.execute(
+                    'INSERT INTO comments (user_id, post_id, content, created_at) '
+                    'VALUES (?, ?, ?, ?)',
+                    (user['id'], post_id, content,
+                     datetime.now().isoformat(timespec='seconds'))
+                )
+                _notify(conn, post['user_id'], user['id'], 'comment', post_id)
+                conn.commit()
+            # пустой content молча пропускается — как и в create_post
 
     comments = conn.execute('''
         SELECT comments.*, users.username, users.full_name, users.avatar_path
@@ -1321,6 +1342,7 @@ def post_comments(post_id):
     return render_template(
         '_post_comments.html', post_id=post_id,
         post_owner_id=post['user_id'], comments=comments, error=error,
+        comments_enabled=post['comments_enabled'],
     )
 
 @app.route('/comment/<int:comment_id>/delete', methods=['POST'])

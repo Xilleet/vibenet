@@ -2028,3 +2028,276 @@ def test_role_default_is_user_after_migration(client):
     conn.close()
     for r in rows:
         assert r['role'] == 'user'
+
+
+# ---------------------------------------------------------------------------
+# 18. Отключение комментариев
+#     (posts.comments_enabled, чекбокс в форме создания/редактирования,
+#      серверный enforcement, существующие комментарии остаются видны)
+# ---------------------------------------------------------------------------
+
+def _create_post(client, content, comments_enabled=True):
+    """Создаёт пост от имени залогиненного пользователя и возвращает его id.
+    comments_enabled=False — снимает чекбокс (не отправляет поле)."""
+    token = csrf(client)
+    data = {'content': content, 'csrf_token': token}
+    if comments_enabled:
+        data['comments_enabled'] = 'on'
+    client.post('/post', data=data, follow_redirects=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT id FROM posts WHERE content = ? ORDER BY id DESC LIMIT 1",
+        (content,),
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    return row['id']
+
+
+def _set_comments_enabled(post_id, enabled):
+    """Прямо в БД переключает comments_enabled — для тестов, где не нужен
+    полный цикл через inline-редактор."""
+    conn = db.connect_db()
+    conn.execute(
+        'UPDATE posts SET comments_enabled = ? WHERE id = ?',
+        (1 if enabled else 0, post_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_comments_default_enabled_after_migration(client):
+    """Миграция 024: всем существующим постам comments_enabled=1 (DEFAULT 1) —
+    текущее поведение не сломано."""
+    conn = db.connect_db()
+    rows = conn.execute(
+        'SELECT id, comments_enabled FROM posts'
+    ).fetchall()
+    conn.close()
+    assert rows  # в тестовой базе есть сиды
+    for r in rows:
+        assert r['comments_enabled'] == 1
+
+
+def test_create_post_with_comments_disabled(client):
+    """Пост, созданный со снятым чекбоксом, получает comments_enabled=0."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост без комментариев', comments_enabled=False)
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT comments_enabled FROM posts WHERE id = ?', (pid,)
+    ).fetchone()
+    conn.close()
+    assert row['comments_enabled'] == 0
+
+
+def test_create_post_with_comments_enabled(client):
+    """Пост, созданный с отмеченным чекбоксом, получает comments_enabled=1."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост с комментариями', comments_enabled=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT comments_enabled FROM posts WHERE id = ?', (pid,)
+    ).fetchone()
+    conn.close()
+    assert row['comments_enabled'] == 1
+
+
+def test_comment_post_rejected_when_disabled(client):
+    """POST /post/<id>/comments не вставляет комментарий, если пост закрыт.
+    Возвращает ветку с сообщением об ошибке (HTMX-friendly)."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост закрытый для комментов',
+                       comments_enabled=False)
+    # Мария пытается комментировать.
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/post/{pid}/comments', data={
+        'content': 'привет', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert 'Автор отключил комментарии' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM comments WHERE post_id = ?', (pid,)
+    ).fetchone()['c']
+    conn.close()
+    assert n == 0
+
+
+def test_comment_post_allowed_when_enabled(client):
+    """Тот же сценарий, но пост открыт — комментарий сохраняется."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост открытый для комментов',
+                       comments_enabled=True)
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/post/{pid}/comments', data={
+        'content': 'привет', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert 'Автор отключил комментарии' not in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM comments WHERE post_id = ?', (pid,)
+    ).fetchone()['c']
+    conn.close()
+    assert n == 1
+
+
+def test_edit_post_toggles_comments_off(client):
+    """Inline-редактор: снятие чекбокса сохраняет comments_enabled=0."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост на редактирование', comments_enabled=True)
+    token = csrf(client)
+    # POST на /post/<id>/edit без comments_enabled → сервер сводит к 0.
+    resp = client.post(f'/post/{pid}/edit', data={
+        'content': 'пост на редактирование (отредактировано)',
+        'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT comments_enabled, content FROM posts WHERE id = ?', (pid,)
+    ).fetchone()
+    conn.close()
+    assert row['comments_enabled'] == 0
+    assert 'отредактировано' in row['content']
+
+
+def test_edit_post_toggles_comments_back_on(client):
+    """Inline-редактор: повторное отмечание чекбокса возвращает comments_enabled=1."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост на повторное включение',
+                       comments_enabled=False)
+    token = csrf(client)
+    resp = client.post(f'/post/{pid}/edit', data={
+        'content': 'пост на повторное включение', 'comments_enabled': 'on',
+        'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT comments_enabled FROM posts WHERE id = ?', (pid,)
+    ).fetchone()
+    conn.close()
+    assert row['comments_enabled'] == 1
+
+
+def test_existing_comments_remain_visible_when_disabled(client):
+    """После выключения комментариев существующие не удаляются — видны в ветке."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост с историей комментов', comments_enabled=True)
+    # Мария оставляет комментарий, пока пост открыт.
+    login(client, 'maria', 'maria123')
+    token = csrf(client)  # свежий токен уже после login (session regenerated)
+    client.post(f'/post/{pid}/comments', data={
+        'content': 'старый комментарий', 'csrf_token': token,
+    })
+    # Иван выключает комментарии.
+    _set_comments_enabled(pid, False)
+    # Мария разворачивает ветку — старый комментарий виден, формы нет.
+    resp = client.get(f'/post/{pid}/comments')
+    html = resp.get_data(as_text=True)
+    assert 'старый комментарий' in html
+    assert 'Автор отключил комментарии' in html
+    assert 'Ваш комментарий...' not in html
+
+
+def test_comments_toggle_shows_disabled_label(client):
+    """Свёрнутая пилюля меняет текст на «Комментарии отключены»."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост с выключенными комментами',
+                       comments_enabled=False)
+    # Лента рендерит _comments_toggle.html с постом (comments_enabled=0).
+    html = client.get('/').get_data(as_text=True)
+    assert 'Комментарии отключены' in html
+
+
+def test_comments_toggle_shows_normal_label_when_enabled(client):
+    """Свёрнутая пилюля показывает «Комментарии» когда включено."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост с включенными комментами',
+                       comments_enabled=True)
+    html = client.get('/').get_data(as_text=True)
+    # На ленте есть как минимум этот пост и его пилюля.
+    assert 'Комментарии' in html
+    # И НЕ должно быть «отключены» для этого поста — точнее, на странице
+    # может быть другой пост с выключенными, но наш — открытый. Проверяем,
+    # что для нашего поста (по id) пилюля не содержит «отключены».
+    # Проще: проверить через GET collapsed-состояние напрямую.
+    resp = client.get(f'/post/{pid}/comments?state=collapsed')
+    collapsed_html = resp.get_data(as_text=True)
+    assert 'Комментарии отключены' not in collapsed_html
+    assert 'Комментарии' in collapsed_html
+
+
+def test_comment_form_hidden_in_branch_when_disabled(client):
+    """Развернутая ветка скрывает форму ввода для выключенного поста."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост ветка без формы', comments_enabled=False)
+    login(client, 'maria', 'maria123')
+    resp = client.get(f'/post/{pid}/comments')
+    html = resp.get_data(as_text=True)
+    assert 'Ваш комментарий...' not in html
+    assert 'Автор отключил комментарии' in html
+
+
+def test_author_cannot_comment_on_own_disabled_post(client):
+    """«Disabled means disabled» — даже автор не может комментировать свой
+    пост с выключенными комментариями. Это сознательное решение: для
+    комментирования автор должен вернуть комментарии обратно."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост автора без комментов',
+                       comments_enabled=False)
+    token = csrf(client)
+    resp = client.post(f'/post/{pid}/comments', data={
+        'content': 'коммент от автора', 'csrf_token': token,
+    })
+    assert 'Автор отключил комментарии' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM comments WHERE post_id = ?', (pid,)
+    ).fetchone()['c']
+    conn.close()
+    assert n == 0
+
+
+def test_comments_enabled_checkbox_in_post_form(client):
+    """Форма создания поста содержит чекбокс comments_enabled (default checked)."""
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    assert 'name="comments_enabled"' in html
+    assert 'checked' in html  # default checked
+
+
+def test_comments_enabled_checkbox_in_edit_form(client):
+    """Inline-редактор содержит чекбокс comments_enabled, отражающий пост."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост для проверки формы редактирования',
+                       comments_enabled=False)
+    # GET на /post/<id>/edit возвращает _post_edit.html с чекбоксом.
+    resp = client.get(f'/post/{pid}/edit')
+    html = resp.get_data(as_text=True)
+    assert 'name="comments_enabled"' in html
+    # comments_enabled=0 → чекбокс НЕ checked.
+    # Проверяем, что в HTML нет 'checked' рядом с этим чекбоксом.
+    # (Грубая проверка: ищем чекбокс и смотрим, нет ли 'checked' в его теге.)
+    import re
+    m = re.search(r'<input[^>]*name="comments_enabled"[^>]*>', html)
+    assert m is not None
+    assert 'checked' not in m.group(0)
+
+
+def test_migrations_024_idempotent(client):
+    """Повторный запуск migrate.run() не ломает колонку (DEFAULT 1 сохраняется)."""
+    migrate.run()
+    conn = db.connect_db()
+    # Колонка существует и NOT NULL DEFAULT 1.
+    cols = conn.execute('PRAGMA table_info(posts)').fetchall()
+    col = next((c for c in cols if c[1] == 'comments_enabled'), None)
+    conn.close()
+    assert col is not None
+    assert col[3] == 1        # notnull
+    assert col[4] is not None  # dflt_value
+

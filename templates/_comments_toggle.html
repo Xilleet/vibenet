@@ -12,13 +12,24 @@
    меняет его содержимое, а не убивает его (бага была именно в старом
    hx-swap="delete": контейнер исчезал, и развернуть повторно было нечем).
 
-   Ожидает в контексте post с полями id и comment_count. #}
+   Ожидает в контексте post с полями id и comment_count (и comments_enabled
+    — если 0, пилюля подкрашивается и меняет текст, но остаётся
+   кликабельной, чтобы прочитать существующие комментарии). #}
 <div class="htmx-fade">
     <button type="button"
             hx-get="{{ url_for('post_comments', post_id=post.id) }}"
             hx-target="#comments-{{ post.id }}"
             hx-swap="innerHTML settle:150ms"
-            class="inline-flex items-center gap-1.5 rounded-full border border-gray-200 px-3 py-1.5 text-xs text-gray-500 hover:border-gray-300 transition">
+            class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition
+                   {% if post.comments_enabled is defined and not post.comments_enabled %}
+                   border-amber-200 bg-amber-50/50 text-amber-600 hover:border-amber-300
+                   {% else %}
+                   border-gray-200 text-gray-500 hover:border-gray-300
+                   {% endif %}">
+        {% if post.comments_enabled is defined and not post.comments_enabled %}
+        Комментарии отключены{% if post.comment_count %} · {{ post.comment_count }}{% endif %}
+        {% else %}
         Комментарии{% if post.comment_count %} · {{ post.comment_count }}{% endif %}
+        {% endif %}
     </button>
 </div>

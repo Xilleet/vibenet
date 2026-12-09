@@ -94,10 +94,12 @@
         {% endif %}
 
         {# Ветка комментариев. post_id передаётся явно — без него
-           _post_comments.html не соберёт url_for('post_comments', ...). #}
+           _post_comments.html не соберёт url_for('post_comments', ...).
+           comments_enabled: форма ввода скрывается, если
+           автор выключил комментарии. #}
         <div class="p-4 flex-1 overflow-y-auto min-h-0">
             <div id="comments-{{ post.id }}">
-                {% with post_id=post.id, comments=comments, post_owner_id=post_owner_id %}
+                {% with post_id=post.id, comments=comments, post_owner_id=post_owner_id, comments_enabled=post.comments_enabled %}
                 {% include '_post_comments.html' %}
                 {% endwith %}
             </div>

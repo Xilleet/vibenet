@@ -8,18 +8,31 @@
     {% endif %}
     <textarea name="content" rows="3"
               class="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF] resize-none">{{ content if content is defined else post.content }}</textarea>
-    <div class="flex items-center gap-2">
-        <button type="submit"
-                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">
-            Сохранить
-        </button>
-        <button type="button"
-                hx-get="{{ url_for('post_body', post_id=post.id) }}"
-                hx-target="#post-body-{{ post.id }}"
-                hx-swap="innerHTML"
-                class="text-xs text-gray-500 hover:underline px-2 py-1.5">
-            Отмена
-        </button>
+    <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+            <button type="submit"
+                    class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-3 py-1.5 rounded-md transition">
+                Сохранить
+            </button>
+            <button type="button"
+                    hx-get="{{ url_for('post_body', post_id=post.id) }}"
+                    hx-target="#post-body-{{ post.id }}"
+                    hx-swap="innerHTML"
+                    class="text-xs text-gray-500 hover:underline px-2 py-1.5">
+                Отмена
+            </button>
+        </div>
+        {# checked берётся из
+           post.comments_enabled — текущее состояние поста. SQLite INTEGER
+           1/0, Jinja тратит его как truthy/falsy. Старые посты (до миграции
+           024) тоже 1 — DEFAULT 1 в миграции. #}
+        <label class="inline-flex items-center gap-1.5 cursor-pointer text-gray-600 text-xs font-medium select-none"
+               title="Снимите, чтобы отключить новые комментарии (существующие останутся видны)">
+            <input type="checkbox" name="comments_enabled" value="on"
+                   {% if post.comments_enabled %}checked{% endif %}
+                   class="w-4 h-4 rounded border-gray-300 text-[#0077FF] focus:ring-[#0077FF] cursor-pointer">
+            <span>Комментарии</span>
+        </label>
     </div>
     {% if post.image_path %}
     <img src="{{ url_for('static', filename=post.image_path) }}"

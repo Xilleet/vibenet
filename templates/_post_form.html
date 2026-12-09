@@ -72,6 +72,17 @@
                 </svg>
                 <span>Граффити</span>
             </button>
+
+            {# Чекбокс «Разрешить комментарии». default checked —
+               текущее поведение сохраняется. Снятое состояние отправляет
+               на сервер НИЧЕГО (HTML-фича: unchecked checkbox не попадает
+               в form data), сервер сводит отсутствие к comments_enabled=0. #}
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-gray-600 text-xs font-medium select-none"
+                   title="Разрешить/Запретить комментарии">
+                <input type="checkbox" name="comments_enabled" value="on" checked
+                       class="w-4 h-4 rounded border-gray-300 text-[#0077FF] focus:ring-[#0077FF] cursor-pointer">
+                <span>Комментарии</span>
+            </label>
         </div>
 
         <button type="submit"

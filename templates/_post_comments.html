@@ -61,7 +61,14 @@
     <p class="text-xs text-red-600">{{ error }}</p>
     {% endif %}
 
-    {% if current_user %}
+    {% if comments_enabled is defined and not comments_enabled %}
+    {# Автор отключил комментарии. Форму не показываем никому
+       (даже автору — disabled means disabled). Существующие комментарии
+       остаются видны выше — история обсуждения не теряется. #}
+    <p class="text-xs text-amber-600 bg-amber-50/60 rounded-md px-2.5 py-1.5">
+        Автор отключил комментарии к этому посту.
+    </p>
+    {% elif current_user %}
     {# Обычная форма, но action уходит в HTMX: hx-post шлёт поля формы
        (включая скрытый csrf_token) AJAX-запросом, а ответ — этот же
        partial — приземляется в контейнер через hx-target + hx-swap. #}
