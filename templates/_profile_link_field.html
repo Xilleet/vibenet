@@ -1,0 +1,65 @@
+{# Одна строка блока «Ссылки» с inline-редактированием.
+   По механике — копия _profile_detail_field.html, но в view-режиме
+   значение рендерится кликабельным <a> (rel="nofollow noopener" target="_blank"),
+   а не простым текстом. Параметры: field, label, value (нормализованный
+   URL/handle из БД), href (полный URL для <a>), display (человекочитаемая
+   подпись ссылки), input_type, max_len, is_owner, edit_mode, invalid
+   (флаг: пользователь ввёл что-то, но нормализация сбросила в '' —
+   показываем сообщение «не похоже на...» вместо молчаливого пустого поля). #}
+<div id="link-{{ field }}" class="flex items-center gap-2 group/link">
+    {% if edit_mode %}
+    <form hx-post="{{ url_for('profile_link', username=p_user.username, field=field) }}"
+          hx-target="#link-{{ field }}"
+          hx-swap="outerHTML"
+          class="flex items-center gap-2 w-full">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <span class="text-gray-400 w-24 shrink-0">{{ label }}:</span>
+        <input type="{{ input_type }}" name="value" value="{{ value or '' }}" autofocus
+               maxlength="{{ max_len }}"
+               placeholder="{% if field == 'website' %}example.com{% elif field == 'telegram' %}username{% else %}vk.com/...{% endif %}"
+               class="flex-1 max-w-[220px] bg-white dark:bg-[#161b22] border border-[#0077FF] rounded-lg px-2.5 py-1 text-xs focus:outline-none text-gray-900 dark:text-gray-100">
+        <button type="submit"
+                class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs px-2.5 py-1 rounded-lg transition font-medium">
+            OK
+        </button>
+        <button type="button"
+                hx-get="{{ url_for('profile_link', username=p_user.username, field=field) }}"
+                hx-target="#link-{{ field }}"
+                hx-swap="outerHTML"
+                class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 px-1 py-1">
+            ✕
+        </button>
+    </form>
+    {% else %}
+    <span class="text-gray-400 w-24 shrink-0">{{ label }}:</span>
+    {% if value and href %}
+    <a href="{{ href }}" rel="nofollow noopener" target="_blank"
+       class="text-[#0077FF] hover:underline font-medium break-all">
+        {{ display }}
+    </a>
+    {% if is_owner %}
+    <button type="button"
+            hx-get="{{ url_for('profile_link', username=p_user.username, field=field, edit=1) }}"
+            hx-target="#link-{{ field }}"
+            hx-swap="outerHTML"
+            title="Редактировать"
+            class="opacity-0 group-hover/link:opacity-100 text-gray-400 hover:text-[#0077FF] text-xs transition">
+        ✎
+    </button>
+    {% endif %}
+    {% elif is_owner %}
+    <button type="button"
+            hx-get="{{ url_for('profile_link', username=p_user.username, field=field, edit=1) }}"
+            hx-target="#link-{{ field }}"
+            hx-swap="outerHTML"
+            class="text-gray-400 hover:text-[#0077FF] italic transition">
+        указать
+    </button>
+    {% endif %}
+    {% endif %}
+    {% if invalid %}
+    <p class="w-full text-[11px] text-amber-600 mt-0.5">
+        Не похоже на {{ label|lower }} — поле оставлено пустым.
+    </p>
+    {% endif %}
+</div>

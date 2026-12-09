@@ -1996,6 +1996,96 @@ PROFILE_DETAIL_FIELDS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Дополнительные ссылки профиля (website, telegram, vk_url).
+#
+# Отдельный whitelist от PROFILE_DETAIL_FIELDS: ссылки требуют нормализации
+# (дописать https://, убрать @ у Telegram, привести VK к полному URL) и
+# валидации (Telegram handle имеет формат [a-z0-9_]{5,32}; URL должен
+# начинаться с http(s)://). Рендерятся кликабельным <a>, не простым текстом,
+# поэтому отдельный partial _profile_link_field.html и отдельный роут
+# profile_link — по образцу profile_detail, но с нормализацией при сохранении.
+# ---------------------------------------------------------------------------
+
+import re as _re_module  # локальный import чтобы не тащить наверх файла
+
+_TELEGRAM_RE = _re_module.compile(r'^[a-z0-9_]{5,32}$')
+
+
+def _normalize_website(raw):
+    """Приводит введённый website к полному URL. Bare domain → https://...
+    Возвращает '' если поле пустое или после нормализации осталось мусором."""
+    v = (raw or '').strip()[:200]
+    if not v:
+        return ''
+    if not v.startswith(('http://', 'https://')):
+        v = 'https://' + v
+    # Минимальная проверка: после scheme:// должен быть хоть один символ,
+    # и где-то должна быть точка (домен). Не URL-валидатор полноценный —
+    # это pet-project, не каталог; full RFC 3986 тут избыточен.
+    rest = v.split('://', 1)[1] if '://' in v else ''
+    if not rest or '.' not in rest:
+        return ''
+    return v
+
+
+def _normalize_telegram(raw):
+    """Telegram username без @, lowercase, валидация [a-z0-9_]{5,32}.
+    Возвращает '' если пусто или не похоже на handle."""
+    v = (raw or '').strip().lstrip('@').lower()[:32]
+    if not v:
+        return ''
+    if not _TELEGRAM_RE.match(v):
+        return ''
+    return v
+
+
+def _normalize_vk(raw):
+    """VK URL или numeric id → https://vk.com/... .
+    Принимает: '12345678' (id), 'durov' (screen name),
+    'https://vk.com/durov', 'vk.com/id123'. Возвращает '' если пусто."""
+    v = (raw or '').strip()[:200]
+    if not v:
+        return ''
+    # Чистый numeric id → https://vk.com/id<digits>
+    if v.isdigit():
+        return f'https://vk.com/id{v}'
+    # Уже полный URL
+    if v.startswith(('http://', 'https://')):
+        if 'vk.com/' in v:
+            return v
+        return ''  # URL, но не VK — не сохраняем
+    # bare 'vk.com/...' → https://vk.com/...
+    if v.startswith('vk.com/'):
+        return 'https://' + v
+    # bare screen name (латиница/цифры/точка, без слешей) → https://vk.com/<name>
+    if _re_module.match(r'^[a-zA-Z0-9.]+$', v) and len(v) <= 64:
+        return f'https://vk.com/{v}'
+    return ''
+
+
+PROFILE_LINK_FIELDS = {
+    'website':  {
+        'label': 'Сайт', 'max_len': 200, 'input_type': 'url',
+        'normalize': _normalize_website,
+        'href': lambda v: v,  # уже полный URL после нормализации
+        'display': lambda v: v.split('://', 1)[1] if '://' in v else v,
+    },
+    'telegram': {
+        'label': 'Telegram', 'max_len': 32, 'input_type': 'text',
+        'normalize': _normalize_telegram,
+        'href': lambda v: f'https://t.me/{v}',
+        'display': lambda v: f'@{v}',
+    },
+    'vk_url':   {
+        'label': 'ВКонтакте', 'max_len': 200, 'input_type': 'text',
+        'normalize': _normalize_vk,
+        'href': lambda v: v,
+        'display': lambda v: v.split('vk.com/', 1)[1] if 'vk.com/' in v else v,
+    },
+}
+
+
 @app.route('/profile/<username>/detail/<field>', methods=['GET', 'POST'])
 def profile_detail(username, field):
     """Inline HTMX-редактирование полей «Подробной информации» (город, день
@@ -2054,6 +2144,73 @@ def profile_detail(username, field):
         label=spec['label'], value=target[field],
         input_type=spec['input_type'], max_len=spec['max_len'],
         is_owner=is_owner, edit_mode=edit_mode,
+    )
+
+
+@app.route('/profile/<username>/link/<field>', methods=['GET', 'POST'])
+def profile_link(username, field):
+    """Inline HTMX-редактирование ссылок профиля (PROF-03): website,
+    telegram, vk_url. Точная копия механики profile_detail, но при
+    сохранении значение пропускается через нормализатор (_normalize_website
+    и т.п.) — это отличает ссылки от простых текстовых полей: bare domain
+    дописывается до https://, @ у Telegram срезается, VK id становится
+    полным URL. Невалидный ввод молча сбрасывается в '' (= «не указано»),
+    как у birthday при кривой дате.
+
+      * GET  /profile/<user>/link/<field>          — отображение (кликабельный <a>);
+      * GET  ...?edit=1 (только владелец)          — форма inline-редактирования;
+      * POST ...                                    — нормализация + сохранение.
+    """
+    spec = PROFILE_LINK_FIELDS.get(field)
+    if not spec:
+        abort(404)
+    user = current_user()
+    conn = get_db()
+    # Тянем все три link-колонки — partial для display-режима может захотеть
+    # соседние значения (на случай будущей «сводки» в одну строку).
+    target = conn.execute(
+        'SELECT id, username, website, telegram, vk_url FROM users '
+        'WHERE username = ?',
+        (username,),
+    ).fetchone()
+    if not target:
+        abort(404)
+
+    is_owner = bool(user and user['username'] == username)
+
+    if request.method == 'POST':
+        if not is_owner:
+            abort(403)
+        raw = request.form.get('value', '')
+        value = spec['normalize'](raw)
+        conn.execute(
+            f'UPDATE users SET {field} = ? WHERE id = ?',
+            (value, target['id']),
+        )
+        conn.commit()
+        target = conn.execute(
+            'SELECT id, username, website, telegram, vk_url FROM users '
+            'WHERE id = ?',
+            (target['id'],),
+        ).fetchone()
+        return render_template(
+            '_profile_link_field.html', p_user=target, field=field,
+            label=spec['label'], value=target[field],
+            href=spec['href'](target[field]) if target[field] else '',
+            display=spec['display'](target[field]) if target[field] else '',
+            input_type=spec['input_type'], max_len=spec['max_len'],
+            is_owner=is_owner, edit_mode=False,
+            invalid=bool(raw.strip()) and not value,
+        )
+
+    edit_mode = is_owner and request.args.get('edit') == '1'
+    return render_template(
+        '_profile_link_field.html', p_user=target, field=field,
+        label=spec['label'], value=target[field],
+        href=spec['href'](target[field]) if target[field] else '',
+        display=spec['display'](target[field]) if target[field] else '',
+        input_type=spec['input_type'], max_len=spec['max_len'],
+        is_owner=is_owner, edit_mode=edit_mode, invalid=False,
     )
 
 @app.route('/profile/<username>/edit', methods=['GET', 'POST'])

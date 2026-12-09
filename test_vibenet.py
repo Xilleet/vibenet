@@ -2824,4 +2824,297 @@ def test_migrations_026_idempotent(client):
     assert row is not None
 
 
+# ---------------------------------------------------------------------------
+# 21. Дополнительные ссылки профиля (website, telegram, vk_url)
+#     (миграция 027, inline-редактирование, нормализация
+#      URL/handle, кликабельный <a> в view-режиме)
+# ---------------------------------------------------------------------------
+
+def _set_link(username, field, value):
+    """Ставит link-поле пользователю прямо в тестовой БД."""
+    conn = db.connect_db()
+    conn.execute(
+        f'UPDATE users SET {field} = ? WHERE username = ?', (value, username)
+    )
+    conn.commit()
+    conn.close()
+
+
+def _get_link(username, field):
+    """Читает link-поле из БД."""
+    conn = db.connect_db()
+    row = conn.execute(
+        f'SELECT {field} FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    conn.close()
+    return row[field] if row else None
+
+
+def test_link_fields_default_empty_after_migration(client):
+    """Миграция 027: всем существующим website/telegram/vk_url = ''."""
+    conn = db.connect_db()
+    rows = conn.execute(
+        'SELECT username, website, telegram, vk_url FROM users'
+    ).fetchall()
+    conn.close()
+    for r in rows:
+        assert r['website'] == ''
+        assert r['telegram'] == ''
+        assert r['vk_url'] == ''
+
+
+def test_profile_link_save_website_normalizes_bare_domain(client):
+    """POST /profile/<u>/link/website с bare domain → сохраняется как https://..."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/link/website', data={
+        'value': 'example.com', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert _get_link('ivan', 'website') == 'https://example.com'
+
+
+def test_profile_link_save_website_keeps_full_url(client):
+    """Полный URL сохраняется as-is."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/website', data={
+        'value': 'https://my.site.org/page', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'website') == 'https://my.site.org/page'
+
+
+def test_profile_link_save_website_rejects_garbage(client):
+    """Не-URL (без точки после scheme) → '', не сохраняется."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/link/website', data={
+        'value': 'not a url at all', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert _get_link('ivan', 'website') == ''
+    # Пользователь видит сообщение «не похоже».
+    assert 'Не похоже' in resp.get_data(as_text=True)
+
+
+def test_profile_link_save_telegram_strips_at(client):
+    """Telegram handle с @ → сохраняется без @, lowercase."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/telegram', data={
+        'value': '@Ivan_Durov', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'telegram') == 'ivan_durov'
+
+
+def test_profile_link_save_telegram_rejects_short(client):
+    """Telegram handle короче 5 символов → ''."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/telegram', data={
+        'value': 'abc', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'telegram') == ''
+
+
+def test_profile_link_save_telegram_rejects_invalid_chars(client):
+    """Telegram handle с недопустимыми символами → ''."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/telegram', data={
+        'value': 'ivan-durov!', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'telegram') == ''
+
+
+def test_profile_link_save_vk_numeric_id(client):
+    """VK numeric id → https://vk.com/id<digits>."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/vk_url', data={
+        'value': '12345678', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'vk_url') == 'https://vk.com/id12345678'
+
+
+def test_profile_link_save_vk_full_url(client):
+    """VK полный URL сохраняется as-is."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/vk_url', data={
+        'value': 'https://vk.com/durov', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'vk_url') == 'https://vk.com/durov'
+
+
+def test_profile_link_save_vk_bare_domain(client):
+    """VK bare 'vk.com/...' → https://vk.com/..."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/vk_url', data={
+        'value': 'vk.com/durov', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'vk_url') == 'https://vk.com/durov'
+
+
+def test_profile_link_save_vk_screen_name(client):
+    """VK bare screen name → https://vk.com/<name>."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/vk_url', data={
+        'value': 'durov', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'vk_url') == 'https://vk.com/durov'
+
+
+def test_profile_link_save_vk_rejects_non_vk_url(client):
+    """URL, но не VK → ''."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/vk_url', data={
+        'value': 'https://github.com/someone', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'vk_url') == ''
+
+
+def test_profile_link_save_empty_clears_field(client):
+    """Пустое значение очищает поле."""
+    _set_link('ivan', 'website', 'https://example.com')
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/profile/ivan/link/website', data={
+        'value': '', 'csrf_token': token,
+    })
+    assert _get_link('ivan', 'website') == ''
+
+
+def test_profile_link_get_shows_clickable_link(client):
+    """GET /profile/<u>/link/website в view-режиме рендерит <a href>."""
+    _set_link('ivan', 'website', 'https://example.com')
+    login(client, 'maria', 'maria123')  # чужой просмотр
+    resp = client.get('/profile/ivan/link/website')
+    html = resp.get_data(as_text=True)
+    assert 'href="https://example.com"' in html
+    assert 'rel="nofollow noopener"' in html
+    assert 'target="_blank"' in html
+
+
+def test_profile_link_get_telegram_renders_t_me_href(client):
+    """Telegram: href ведёт на t.me/<handle>, display — @<handle>."""
+    _set_link('ivan', 'telegram', 'ivan_durov')
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan/link/telegram').get_data(as_text=True)
+    assert 'href="https://t.me/ivan_durov"' in html
+    assert '@ivan_durov' in html
+
+
+def test_profile_link_owner_sees_edit_pencil(client):
+    """Владелец в view-режиме видит ✎ (кнопку редактирования)."""
+    _set_link('ivan', 'website', 'https://example.com')
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/profile/ivan/link/website').get_data(as_text=True)
+    assert '✎' in html or 'hx-get' in html
+
+
+def test_profile_link_non_owner_no_edit(client):
+    """Чужому пользователю ✎ не показывается."""
+    _set_link('ivan', 'website', 'https://example.com')
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan/link/website').get_data(as_text=True)
+    # Кнопка редактирования есть только для is_owner.
+    assert 'edit=1' not in html
+
+
+def test_profile_link_owner_edit_mode_shows_form(client):
+    """GET ?edit=1 (владелец) → форма inline-редактирования с input."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/profile/ivan/link/website?edit=1')
+    html = resp.get_data(as_text=True)
+    assert '<form' in html
+    assert 'name="value"' in html
+    assert 'type="url"' in html  # input_type=url для website
+
+
+def test_profile_link_post_403_for_non_owner(client):
+    """Чужой не может редактировать ссылки — 403."""
+    _set_link('ivan', 'website', 'https://example.com')
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/link/website', data={
+        'value': 'https://evil.com', 'csrf_token': token,
+    })
+    assert resp.status_code == 403
+    # Значение не изменилось.
+    assert _get_link('ivan', 'website') == 'https://example.com'
+
+
+def test_profile_link_404_for_unknown_field(client):
+    """Неизвестное поле → 404 (whitelist)."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/profile/ivan/link/icq')
+    assert resp.status_code == 404
+
+
+def test_profile_link_404_for_unknown_user(client):
+    """Несуществующий пользователь → 404."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/profile/nobody/link/website')
+    assert resp.status_code == 404
+
+
+def test_profile_link_requires_csrf(client):
+    """POST без CSRF → 400."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.post('/profile/ivan/link/website', data={'value': 'x.com'})
+    assert resp.status_code == 400
+
+
+def test_profile_link_requires_auth(client):
+    """Аноним → редирект на /login."""
+    token = csrf(client)
+    resp = client.post('/profile/ivan/link/website', data={
+        'value': 'x.com', 'csrf_token': token,
+    })
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_profile_page_shows_links_section_for_owner(client):
+    """На своём профиле — секция «Ссылки» видна (даже если пусто, есть «указать»)."""
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Сайт:' in html or 'указать' in html
+    assert 'Telegram:' in html
+    assert 'ВКонтакте:' in html
+
+
+def test_profile_page_shows_links_for_other_when_set(client):
+    """На чужом профиле ссылки видны только если установлены."""
+    _set_link('ivan', 'website', 'https://example.com')
+    _set_link('ivan', 'telegram', 'ivan_durov')
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'https://example.com' in html
+    assert '@ivan_durov' in html
+
+
+def test_profile_page_hides_links_section_when_empty_and_not_owner(client):
+    """Чужой профиль без ссылок — секция «Ссылки» не видна."""
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    # Ivan не владелец (это maria смотрит) и ссылок нет → секция скрыта.
+    assert 'Сайт:' not in html
+    assert 'Telegram:' not in html
+
+
+def test_migrations_027_idempotent(client):
+    """Повторный migrate.run() не ломает колонки."""
+    migrate.run()
+    conn = db.connect_db()
+    cols = {c[1] for c in conn.execute('PRAGMA table_info(users)').fetchall()}
+    conn.close()
+    assert {'website', 'telegram', 'vk_url'}.issubset(cols)
+
+
+
 
