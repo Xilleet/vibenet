@@ -71,6 +71,7 @@ ENDPOINT_GROUPS = {
     'toggle_block': 'write',
     'profile_status': 'write',
     'chat': 'messages',
+    'report': 'write',
 }
 
 _lock = threading.Lock()

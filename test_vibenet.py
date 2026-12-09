@@ -1374,6 +1374,145 @@ def test_register_accepts_strong_password(client):
 
 
 # ---------------------------------------------------------------------------
+# 20. Система жалоб (репорты на посты, комментарии, профили)
+# ---------------------------------------------------------------------------
+
+def test_report_post_creates_record(client):
+    """SAFE-02: жалоба на чужой пост создаёт запись в reports и ведёт на done."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'post', 'id': '1', 'reason': 'Спам', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Жалоба отправлена' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT * FROM reports WHERE target_type='post' AND target_id=1"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert row['reporter_id'] == 2          # maria
+    assert row['reason'] == 'Спам'
+    assert row['status'] == 'open'
+
+
+def test_report_post_rejects_own_content(client):
+    """Жалоба на свой пост → 403."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'post', 'id': '1', 'reason': 'Спам', 'csrf_token': token,
+    })
+    assert resp.status_code == 403
+
+
+def test_report_post_nonexistent_404(client):
+    """Жалоба на несуществующий пост → 404."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'post', 'id': '99999', 'reason': 'Спам', 'csrf_token': token,
+    })
+    assert resp.status_code == 404
+
+
+def test_report_duplicate_rejected(client):
+    """Повторная жалоба на тот же объект отклоняется дружележным сообщением."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/report', data={
+        'type': 'post', 'id': '1', 'reason': 'Спам', 'csrf_token': token,
+    }, follow_redirects=True)
+    resp = client.post('/report', data={
+        'type': 'post', 'id': '1', 'reason': 'NSFW-контент', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'уже отправляли жалобу' in resp.get_data(as_text=True)
+
+
+def test_report_comment_creates_record(client):
+    """SAFE-03: жалоба на чужой комментарий создаёт запись."""
+    # Иван оставляет комментарий на своём посту 1.
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/post/1/comments', data={
+        'content': 'Тестовый коммент', 'csrf_token': token,
+    }, follow_redirects=True)
+    conn = db.connect_db()
+    c = conn.execute(
+        'SELECT id, user_id FROM comments WHERE post_id=1 ORDER BY id DESC LIMIT 1'
+    ).fetchone()
+    conn.close()
+    assert c is not None and c['user_id'] == 1      # ivan
+    # Мария жалуется на комментарий Ивана.
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'comment', 'id': str(c['id']),
+        'reason': 'Оскорбление или угрозы', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'Жалоба отправлена' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT * FROM reports WHERE target_type=? AND target_id=?',
+        ('comment', c['id']),
+    ).fetchone()
+    conn.close()
+    assert row is not None and row['reporter_id'] == 2
+
+
+def test_report_profile_creates_record(client):
+    """SAFE-04: жалоба на профиль создаёт запись (target_id = users.id)."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'profile', 'id': '1', 'reason': 'NSFW-контент',
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'Жалоба отправлена' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT * FROM reports WHERE target_type='profile' AND target_id=1"
+    ).fetchone()
+    conn.close()
+    assert row is not None and row['reporter_id'] == 2
+
+
+def test_report_requires_auth(client):
+    """Аноним → редирект на /login."""
+    resp = client.get('/report?type=post&id=1')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_report_invalid_type_400(client):
+    """Неверный target_type → 400."""
+    login(client, 'maria', 'maria123')
+    assert client.get('/report?type=bogus&id=1').status_code == 400
+
+
+def test_report_invalid_reason_rejected(client):
+    """Несуществующая причина отклоняется (форма перерисовывается с ошибкой)."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/report', data={
+        'type': 'post', 'id': '1', 'reason': 'что-то своё',
+        'csrf_token': token,
+    })
+    assert 'Выберите причину' in resp.get_data(as_text=True)
+
+
+def test_report_get_shows_form(client):
+    """GET /report?type=post&id=1 показывает форму со списком причин."""
+    login(client, 'maria', 'maria123')
+    resp = client.get('/report?type=post&id=1')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'Пожаловаться на публикацию' in html
+    assert 'Спам' in html and 'NSFW-контент' in html
+
+
+# ---------------------------------------------------------------------------
 # 16. Форма аватара (rect/circle/squircle) и миниатюры
 # ---------------------------------------------------------------------------
 

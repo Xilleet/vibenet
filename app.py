@@ -172,6 +172,20 @@ RESERVED_USERNAMES = {
     'noreply', 'no-reply', 'info', 'contact', 'team', 'api', 'null',
 }
 
+# Система жалоб. REPORT_TARGETS — допустимые типы объекта
+# ('post'/'comment'/'profile'); target_id — id поста/комментария либо users.id
+# для профиля. REPORT_REASONS — фиксированный список причин (select в /report).
+# Жалоба создаётся POST /report; рассматривать их будет модераторская панель
+# SAFE-09 (P1) — отдельная задача, здесь только приём и хранение.
+REPORT_TARGETS = ('post', 'comment', 'profile')
+REPORT_REASONS = (
+    'Спам',
+    'Оскорбление или угрозы',
+    'NSFW-контент',
+    'Нарушение авторских прав',
+    'Другое',
+)
+
 MAX_COVER_BYTES = 4 * 1024 * 1024       # 4 МБ на обложку
 COVER_WIDTH = 1200
 COVER_HEIGHT = 360            # сжимаем длинную сторону до 1200px
@@ -2089,6 +2103,93 @@ def toggle_block(username):
 
     conn.commit()
     return redirect(url_for('profile', username=username))
+
+
+@app.route('/report', methods=['GET', 'POST'])
+def report():
+    """Жалоба на публикацию/комментарий/профиль.
+
+    GET /report?type=<post|comment|profile>&id=<int> — форма с выбором причины;
+    POST — создаёт запись в reports и редиректит (PRG) на ?done=1. Нельзя
+    жаловаться на свой контент (403) и на несуществующий объект (404). На один
+    объект — одна жалоба от пользователя (UNIQUE-индекс страхует на уровне БД,
+    здесь — pre-check с дружележным сообщением). Rate limit: write-группа."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    is_post = request.method == 'POST'
+    src = request.form if is_post else request.args
+    target_type = src.get('type', '').strip()
+    target_id_raw = src.get('id', '').strip()
+
+    if target_type not in REPORT_TARGETS:
+        abort(400)
+    try:
+        target_id = int(target_id_raw)
+    except (TypeError, ValueError):
+        abort(400)
+    if target_id <= 0:
+        abort(400)
+
+    conn = get_db()
+    # Загружаем объект + его владельца; 404, если не существует.
+    if target_type == 'post':
+        row = conn.execute(
+            'SELECT id, user_id FROM posts WHERE id = ?', (target_id,)
+        ).fetchone()
+        owner_id = row['user_id'] if row else None
+        label = 'публикацию'
+    elif target_type == 'comment':
+        row = conn.execute(
+            'SELECT id, user_id FROM comments WHERE id = ?', (target_id,)
+        ).fetchone()
+        owner_id = row['user_id'] if row else None
+        label = 'комментарий'
+    else:  # profile
+        row = conn.execute(
+            'SELECT id, username, full_name FROM users WHERE id = ?', (target_id,)
+        ).fetchone()
+        owner_id = row['id'] if row else None
+        label = 'пользователя'
+    if not row:
+        abort(404)
+    if owner_id == user['id']:
+        abort(403)
+
+    if is_post:
+        reason = request.form.get('reason', '').strip()
+        if reason not in REPORT_REASONS:
+            return render_template(
+                'report.html', target_type=target_type, target_id=target_id,
+                label=label, reasons=REPORT_REASONS, done=False,
+                error='Выберите причину из списка.',
+            )
+        already = conn.execute(
+            'SELECT 1 FROM reports WHERE reporter_id = ? AND target_type = ? '
+            'AND target_id = ?',
+            (user['id'], target_type, target_id),
+        ).fetchone()
+        if already:
+            return render_template(
+                'report.html', target_type=target_type, target_id=target_id,
+                label=label, reasons=REPORT_REASONS, done=False,
+                error='Вы уже отправляли жалобу на этот объект.',
+            )
+        conn.execute(
+            'INSERT INTO reports (reporter_id, target_type, target_id, reason, '
+            'status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            (user['id'], target_type, target_id, reason, 'open',
+             datetime.now().isoformat(timespec='seconds')),
+        )
+        conn.commit()
+        return redirect(url_for('report', type=target_type, id=target_id, done='1'))
+
+    return render_template(
+        'report.html', target_type=target_type, target_id=target_id,
+        label=label, reasons=REPORT_REASONS,
+        done=request.args.get('done') == '1', error=None,
+    )
 
 
 @app.route('/profile/<username>')

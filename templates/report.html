@@ -1,0 +1,50 @@
+{% extends 'base.html' %}
+{% block title %}Жалоба · VibeNet{% endblock %}
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-8">
+    <a href="{{ url_for('feed') }}"
+       class="text-sm text-gray-400 hover:text-[#0077FF] transition">← Назад</a>
+    <div class="mt-4 bg-white rounded-2xl border border-gray-200/80 shadow-sm p-6">
+        {% if done %}
+        <h1 class="text-xl font-semibold text-gray-900">Жалоба отправлена</h1>
+        <p class="mt-2 text-sm text-gray-600 leading-relaxed">
+            Спасибо — жалоба на {{ label }} принята. Модератор рассмотрит её
+            в порядке очереди; статус «открыта» до проверки (панель модератора
+            SAFE-09 — в работе).
+        </p>
+        <a href="{{ url_for('feed') }}"
+           class="mt-5 inline-block bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-xl transition">
+            На главную
+        </a>
+        {% else %}
+        <h1 class="text-xl font-semibold text-gray-900">Пожаловаться на {{ label }}</h1>
+        <p class="mt-2 text-sm text-gray-500 leading-relaxed">
+            Опишите, что именно нарушает правила. Жалоба уйдёт модератору —
+            повторно пожаловаться на тот же объект нельзя.
+        </p>
+        {% if error %}
+        <p class="mt-3 text-sm text-red-600">{{ error }}</p>
+        {% endif %}
+        <form method="post" class="mt-4 space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="type" value="{{ target_type }}">
+            <input type="hidden" name="id" value="{{ target_id }}">
+            <label class="block">
+                <span class="text-sm font-medium text-gray-700">Причина</span>
+                <select name="reason" required
+                        class="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0077FF]">
+                    <option value="" selected disabled>— выберите —</option>
+                    {% for r in reasons %}
+                    <option value="{{ r }}">{{ r }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit"
+                    class="w-full bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-xl transition">
+                Отправить жалобу
+            </button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

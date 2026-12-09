@@ -74,6 +74,12 @@
                                 </button>
                                 {% endif %}
                             </form>
+                            {% if current_user.username != user.username %}
+                            <a href="{{ url_for('report', type='profile', id=user.id) }}"
+                               class="block text-center text-xs text-gray-400 hover:text-red-600 hover:underline py-1 transition">
+                                Пожаловаться
+                            </a>
+                            {% endif %}
                             {% endif %}
                         {% endif %}
                     {% endif %}

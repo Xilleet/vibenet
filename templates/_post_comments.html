@@ -43,6 +43,10 @@
                             hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
                             class="text-gray-400 hover:text-red-600 ml-2 transition">удалить</button>
                     {% endif %}
+                    {% if current_user and current_user['id'] != c.user_id %}
+                    <a href="{{ url_for('report', type='comment', id=c.id) }}"
+                       class="text-gray-400 hover:text-red-600 ml-2 transition">пожаловаться</a>
+                    {% endif %}
                 </p>
                 <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ c.content }}</p>
             </div>
