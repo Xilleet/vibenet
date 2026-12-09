@@ -1,0 +1,155 @@
+{% extends 'base.html' %}
+{% block title %}Модерация · VibeNet{% endblock %}
+{% block content %}
+<div class="max-w-4xl mx-auto px-4 py-8">
+    <a href="{{ url_for('feed') }}"
+       class="text-sm text-gray-400 hover:text-[#0077FF] transition">← Назад</a>
+
+    <div class="mt-4 bg-white rounded-2xl border border-gray-200/80 shadow-sm p-6">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+                <h1 class="text-xl font-semibold text-gray-900">Модераторская панель</h1>
+                <p class="mt-1 text-sm text-gray-500 leading-relaxed">
+                    Очередь жалоб от пользователей. <span class="font-medium text-gray-700">«Принять»</span> —
+                    жалоба обоснована, меры приняты; <span class="font-medium text-gray-700">«Отклонить»</span> —
+                    нарушения нет, контент остаётся. Действие фиксирует кто и когда закрыл жалобу.
+                </p>
+            </div>
+            {% if is_admin %}
+            <span class="inline-flex items-center gap-1 text-xs font-medium text-[#0077FF] bg-[#0077FF]/10 rounded-full px-2.5 py-1">
+                root-admin
+            </span>
+            {% else %}
+            <span class="inline-flex items-center gap-1 text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2.5 py-1">
+                moderator
+            </span>
+            {% endif %}
+        </div>
+
+        {% if request.args.get('done') == 'closed' %}
+        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 rounded-lg px-3 py-2">
+            Жалоба закрыта.
+        </p>
+        {% elif request.args.get('done') == 'already-closed' %}
+        <p class="mt-4 text-sm text-amber-700 bg-amber-50/70 border border-amber-100 rounded-lg px-3 py-2">
+            Жалоба уже была закрыта — повторное действие не требуется.
+        </p>
+        {% endif %}
+
+        {# Фильтры по статусу + счётчики. Активный фильтр подсвечен, как
+           активный раздел в левом меню (тот же токен bg-[#0077FF]/10). #}
+        <div class="mt-5 flex flex-wrap items-center gap-2 text-sm">
+            {% set active = 'bg-[#0077FF]/10 text-[#0077FF] font-medium' %}
+            {% set idle = 'text-gray-600 hover:bg-gray-100' %}
+            <a href="{{ url_for('moderation', status='open') }}"
+               class="rounded-lg px-3 py-1.5 transition {{ active if status == 'open' else idle }}">
+                Открытые {% if counts and counts['open'] %}<span class="ml-1 opacity-70">{{ counts['open'] }}</span>{% endif %}
+            </a>
+            <a href="{{ url_for('moderation', status='reviewed') }}"
+               class="rounded-lg px-3 py-1.5 transition {{ active if status == 'reviewed' else idle }}">
+                Принятые {% if counts and counts['reviewed'] %}<span class="ml-1 opacity-70">{{ counts['reviewed'] }}</span>{% endif %}
+            </a>
+            <a href="{{ url_for('moderation', status='dismissed') }}"
+               class="rounded-lg px-3 py-1.5 transition {{ active if status == 'dismissed' else idle }}">
+                Отклонённые {% if counts and counts['dismissed'] %}<span class="ml-1 opacity-70">{{ counts['dismissed'] }}</span>{% endif %}
+            </a>
+            <a href="{{ url_for('moderation', status='all') }}"
+               class="rounded-lg px-3 py-1.5 transition {{ active if status == 'all' else idle }}">
+                Все {% if counts and counts['total'] %}<span class="ml-1 opacity-70">{{ counts['total'] }}</span>{% endif %}
+            </a>
+        </div>
+
+        {% if reports %}
+        <div class="mt-4 overflow-x-auto">
+            <table class="w-full text-sm">
+                <thead>
+                    <tr class="text-left text-xs uppercase tracking-wide text-gray-400 border-b border-gray-100">
+                        <th class="py-2 pr-4 font-medium">Объект</th>
+                        <th class="py-2 pr-4 font-medium">Причина</th>
+                        <th class="py-2 pr-4 font-medium">Жалоба от</th>
+                        <th class="py-2 pr-4 font-medium">Создана</th>
+                        <th class="py-2 pr-4 font-medium">Статус</th>
+                        <th class="py-2 font-medium text-right">Действие</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100">
+                    {% for r in reports %}
+                    <tr class="align-top">
+                        <td class="py-3 pr-4">
+                            <div class="text-xs text-gray-400">{{ r.target_label.kind }}</div>
+                            <div class="text-gray-800 leading-snug">
+                                {% if r.target_label.href %}
+                                <a href="{{ r.target_label.href }}" target="_blank"
+                                   class="hover:text-[#0077FF] transition">{{ r.target_label.text }}</a>
+                                {% else %}
+                                <span class="text-gray-500 italic">{{ r.target_label.text }}</span>
+                                {% endif %}
+                            </div>
+                        </td>
+                        <td class="py-3 pr-4 text-gray-700">{{ r.reason }}</td>
+                        <td class="py-3 pr-4">
+                            {% if r.reporter_username %}
+                            <a href="{{ url_for('profile', username=r.reporter_username) }}"
+                               class="text-gray-700 hover:text-[#0077FF] transition">@{{ r.reporter_username }}</a>
+                            {% else %}
+                            <span class="text-gray-400 italic">(удалён)</span>
+                            {% endif %}
+                        </td>
+                        <td class="py-3 pr-4 text-gray-500 whitespace-nowrap">
+                            {{ r.created_at | short_dt }}
+                        </td>
+                        <td class="py-3 pr-4">
+                            {% if r.status == 'open' %}
+                            <span class="inline-flex items-center text-xs font-medium text-amber-700 bg-amber-50 rounded-full px-2 py-0.5">открыта</span>
+                            {% elif r.status == 'reviewed' %}
+                            <span class="inline-flex items-center text-xs font-medium text-emerald-700 bg-emerald-50 rounded-full px-2 py-0.5">принята</span>
+                            {% elif r.status == 'dismissed' %}
+                            <span class="inline-flex items-center text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2 py-0.5">отклонена</span>
+                            {% endif %}
+                            {% if r.status != 'open' and r.resolved_at %}
+                            <div class="mt-1 text-[11px] text-gray-400">
+                                {{ r.resolved_at | short_dt }}
+                            </div>
+                            {% endif %}
+                        </td>
+                        <td class="py-3 text-right whitespace-nowrap">
+                            {% if r.status == 'open' %}
+                            <form method="post" class="inline"
+                                  action="{{ url_for('moderation_resolve', report_id=r.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit"
+                                        class="inline-flex items-center bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-2.5 py-1.5 rounded-lg transition">
+                                    Принять
+                                </button>
+                            </form>
+                            <form method="post" class="inline ml-1"
+                                  action="{{ url_for('moderation_dismiss', report_id=r.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit"
+                                        class="inline-flex items-center bg-white hover:bg-gray-50 text-gray-700 text-xs font-medium px-2.5 py-1.5 rounded-lg border border-gray-200 transition">
+                                    Отклонить
+                                </button>
+                            </form>
+                            {% else %}
+                            <span class="text-xs text-gray-300">—</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="mt-6 text-center py-10 text-gray-400 text-sm">
+            {% if status == 'open' %}
+            Очередь пуста — нет открытых жалоб.
+            {% elif status == 'all' %}
+            Жалоб пока нет вообще.
+            {% else %}
+            В этом разделе пока пусто.
+            {% endif %}
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

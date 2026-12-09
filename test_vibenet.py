@@ -1724,3 +1724,307 @@ def test_avatar_shape_and_thumbnail_upload(client):
     assert user['avatar_shape'] == 'rect'
     assert user['avatar_thumb_path'] is not None
     assert user['avatar_thumb_path'].endswith('_thumb.jpg')
+
+
+# ---------------------------------------------------------------------------
+# Модераторская панель v1
+#     (модель ролей + очередь жалоб + resolve/dismiss + аудит)
+#
+# Хелперы ниже ставят роль ПРЯМО в тестовой БД — так же, как _set_privacy
+# выше: v1 не имеет admin-UI promote/demote, раздача прав —
+# через БД/CLI. Bootstrap-admin через env VIBENET_ADMIN_PASSWORD в тестах
+# не срабатывает (переменная не задана), поэтому users == 3 остаётся верным
+# для test_migrations_idempotent.
+# ---------------------------------------------------------------------------
+
+def _set_role(username, role):
+    """Ставит роль пользователю прямо в тестовой БД (минуя UI — его в v1 нет)."""
+    conn = db.connect_db()
+    conn.execute(
+        'UPDATE users SET role = ? WHERE username = ?', (role, username)
+    )
+    conn.commit()
+    conn.close()
+
+
+def _make_report(reporter_username, target_type, target_id, reason='Спам'):
+    """Создаёт жалобу от имени пользователя прямо в БД — для тестов панели
+    не нужен полный цикл POST /report (он покрыт в секции 19). Возвращает id."""
+    conn = db.connect_db()
+    user = conn.execute(
+        'SELECT id FROM users WHERE username = ?', (reporter_username,)
+    ).fetchone()
+    conn.execute(
+        'INSERT INTO reports (reporter_id, target_type, target_id, reason, '
+        'status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        (user['id'], target_type, target_id, reason, 'open',
+         datetime.now().isoformat(timespec='seconds')),
+    )
+    conn.commit()
+    rid = conn.execute(
+        "SELECT id FROM reports WHERE reporter_id = ? AND target_type = ? "
+        "AND target_id = ?",
+        (user['id'], target_type, target_id),
+    ).fetchone()['id']
+    conn.close()
+    return rid
+
+
+def test_moderation_panel_403_for_plain_user(client):
+    """Обычный пользователь (role='user') получает 403, не редирект."""
+    login(client, 'maria', 'maria123')
+    resp = client.get('/moderation')
+    assert resp.status_code == 403
+
+
+def test_moderation_panel_403_for_anonymous(client):
+    """Анониму — редирект на /login (require_auth срабатывает раньше роли)."""
+    resp = client.get('/moderation')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_moderation_panel_visible_to_moderator(client):
+    """Модератор видит панель и ссылку на неё в сайдбаре."""
+    _set_role('ivan', 'moderator')
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/moderation')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'Модераторская панель' in html
+    # Ссылка в сайдбаре появляется только для is_moderator.
+    assert 'Модерация' in html
+
+
+def test_moderation_panel_visible_to_admin(client):
+    """Admin (root) тоже видит панель — иерархия: старший умеет всё, что младший."""
+    _set_role('ivan', 'admin')
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/moderation')
+    assert resp.status_code == 200
+    assert 'root-admin' in resp.get_data(as_text=True)
+
+
+def test_moderation_nav_link_hidden_from_plain_user(client):
+    """В сайдбаре обычного пользователя ссылки «Модерация» нет."""
+    login(client, 'maria', 'maria123')
+    # Главная страница показывает сайдбар залогиненного юзера.
+    html = client.get('/').get_data(as_text=True)
+    # Ссылка url_for('moderation') присутствует только внутри {% if is_moderator %}.
+    assert '/moderation"' not in html
+
+
+def test_moderation_nav_link_shown_to_moderator(client):
+    """В сайдбаре модератора есть ссылка /moderation."""
+    _set_role('ivan', 'moderator')
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    assert '/moderation"' in html
+
+
+def test_moderation_pending_badge_count(client):
+    """Бейдж в сайдбаре считает только открытые жалобы."""
+    _set_role('ivan', 'moderator')
+    _make_report('maria', 'post', 1, reason='Спам')
+    _make_report('alex', 'post', 1, reason='NSFW-контент')
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    # Должен увидеть «2» в бейдже. Ищем в районе id="badge-reports".
+    assert 'badge-reports' in html
+    # Числовой бейдж — span ... >2</span>.
+    import re
+    m = re.search(r'id="badge-reports"[^>]*>.*?<span[^>]*>(\d+)</span>',
+                  html, re.S)
+    assert m is not None
+    assert m.group(1) == '2'
+
+
+def test_moderation_resolve_changes_status_and_writes_audit(client):
+    """POST /moderation/<id>/resolve: status → 'reviewed', resolved_by/at — заполнены."""
+    _set_role('ivan', 'moderator')
+    rid = _make_report('maria', 'post', 1, reason='Спам')
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post(f'/moderation/{rid}/resolve', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Жалоба закрыта' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT status, resolved_by, resolved_at FROM reports WHERE id = ?',
+        (rid,),
+    ).fetchone()
+    conn.close()
+    assert row['status'] == 'reviewed'
+    assert row['resolved_by'] == 1            # ivan
+    assert row['resolved_at'] is not None
+
+
+def test_moderation_dismiss_changes_status_and_writes_audit(client):
+    """POST /moderation/<id>/dismiss: status → 'dismissed', аудит записан."""
+    _set_role('ivan', 'moderator')
+    rid = _make_report('maria', 'post', 1, reason='Другое')
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post(f'/moderation/{rid}/dismiss', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT status, resolved_by, resolved_at FROM reports WHERE id = ?',
+        (rid,),
+    ).fetchone()
+    conn.close()
+    assert row['status'] == 'dismissed'
+    assert row['resolved_by'] == 1
+    assert row['resolved_at'] is not None
+
+
+def test_moderation_resolve_404_for_nonexistent_report(client):
+    """Жалобы с таким id нет → 404."""
+    _set_role('ivan', 'moderator')
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/moderation/99999/resolve', data={
+        'csrf_token': token,
+    })
+    assert resp.status_code == 404
+
+
+def test_moderation_resolve_already_closed_is_noop(client):
+    """Повторное закрытие уже закрытой жалобы — не падает, статус не меняет."""
+    _set_role('ivan', 'moderator')
+    rid = _make_report('maria', 'post', 1, reason='Спам')
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    # Закрываем один раз (resolve → reviewed).
+    client.post(f'/moderation/{rid}/resolve', data={'csrf_token': token})
+    # Пытаемся закрыть снова dismiss-ом — должно остаться reviewed.
+    resp = client.post(f'/moderation/{rid}/dismiss', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'уже была закрыта' in resp.get_data(as_text=True)
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT status FROM reports WHERE id = ?', (rid,)
+    ).fetchone()
+    conn.close()
+    assert row['status'] == 'reviewed'
+
+
+def test_moderation_resolve_403_for_plain_user(client):
+    """Обычный юзер не может закрыть жалобу даже с валидным CSRF — 403."""
+    _set_role('ivan', 'moderator')
+    rid = _make_report('maria', 'post', 1, reason='Спам')
+    # Логинимся как maria (role='user', не модератор).
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/moderation/{rid}/resolve', data={
+        'csrf_token': token,
+    })
+    assert resp.status_code == 403
+    # Жалоба осталась открытой.
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT status, resolved_by FROM reports WHERE id = ?', (rid,)
+    ).fetchone()
+    conn.close()
+    assert row['status'] == 'open'
+    assert row['resolved_by'] is None
+
+
+def test_moderation_resolve_requires_csrf(client):
+    """POST без CSRF-токена отбивается 400 (общий before_request)."""
+    _set_role('ivan', 'moderator')
+    rid = _make_report('maria', 'post', 1, reason='Спам')
+    login(client, 'ivan', 'ivan123')
+    resp = client.post(f'/moderation/{rid}/resolve', data={})
+    assert resp.status_code == 400
+
+
+def test_moderation_queue_lists_open_first(client):
+    """/moderation?status=open показывает только открытые жалобы."""
+    _set_role('ivan', 'moderator')
+    open_rid = _make_report('maria', 'post', 1, reason='Спам')
+    closed_rid = _make_report('alex', 'post', 1, reason='NSFW-контент')
+    # Закрываем вторую.
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post(f'/moderation/{closed_rid}/dismiss', data={'csrf_token': token})
+    # В фильтре open — только первая.
+    resp = client.get('/moderation?status=open')
+    html = resp.get_data(as_text=True)
+    assert 'Спам' in html
+    assert 'NSFW-контент' not in html
+
+
+def test_moderation_filter_invalid_falls_back_to_open(client):
+    """Неверный ?status=... мягко падает в 'open' (200, не 400)."""
+    _set_role('ivan', 'moderator')
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/moderation?status=bogus')
+    assert resp.status_code == 200
+
+
+def test_moderation_shows_target_label_for_post_comment_profile(client):
+    """Таблица рендерит описание объекта жалобы для всех трёх типов."""
+    _set_role('ivan', 'moderator')
+    # profile жалоба на alex (id=3).
+    _make_report('maria', 'profile', 3, reason='NSFW-контент')
+    # post жалоба на пост 1.
+    _make_report('maria', 'post', 1, reason='Спам')
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/moderation?status=open').get_data(as_text=True)
+    # Профиль: видно имя/ник автора (Alexey Smirnov / @alex).
+    assert '@alex' in html
+    # Публикация: превью содержимого поста 1 из сидов 001.
+    assert 'Flask' in html or 'HTMX' in html or 'лента' in html or 'поднял' in html
+
+
+def test_moderation_deleted_target_marked(client):
+    """Жалоба на удалённый пост — в таблице помечена «(удалён)»."""
+    _set_role('ivan', 'moderator')
+    # Создаём пост, жалуемся, удаляем пост — модератор видит «(удалён)».
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/post', data={
+        'content': 'пост на удаление', 'csrf_token': token,
+    }, follow_redirects=True)
+    conn = db.connect_db()
+    post = conn.execute(
+        "SELECT id FROM posts WHERE content = 'пост на удаление'"
+    ).fetchone()
+    conn.close()
+    assert post is not None
+    pid = post['id']
+    # Мария жалоба на этот пост.
+    _make_report('maria', 'post', pid, reason='Спам')
+    # Иван удаляет пост.
+    client.post(f'/post/{pid}/delete', data={'csrf_token': token})
+    html = client.get('/moderation?status=open').get_data(as_text=True)
+    assert '(удалён)' in html
+
+
+def test_role_helper_is_moderator_and_is_admin():
+    """Граничные проверки хелперов на разных ролях."""
+    from app import is_admin, is_moderator
+    assert is_moderator({'role': 'moderator'}) is True
+    assert is_moderator({'role': 'admin'}) is True
+    assert is_moderator({'role': 'user'}) is False
+    assert is_moderator(None) is False
+    assert is_admin({'role': 'admin'}) is True
+    assert is_admin({'role': 'moderator'}) is False
+    assert is_admin({'role': 'user'}) is False
+    assert is_admin(None) is False
+
+
+def test_role_default_is_user_after_migration(client):
+    """Миграция 023 ставит role='user' всем существующим — никто не получил прав случайно."""
+    conn = db.connect_db()
+    rows = conn.execute('SELECT username, role FROM users').fetchall()
+    conn.close()
+    for r in rows:
+        assert r['role'] == 'user'

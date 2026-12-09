@@ -244,6 +244,36 @@ def current_user():
     g.current_user = user
     return user
 
+def is_moderator(user):
+    """Может ли пользователь разбирать жалобы (moderator ИЛИ admin).
+
+    Иерархия ролей: user → moderator → admin. Каждый старший умеет всё,
+    что младший, поэтому moderator-проверка — это role IN ('moderator','admin').
+    None (аноним) и незнакомая роль безопасно дают False. Колонка role
+    добавляется миграцией 023; defensively через _role() — если колонки
+    вдруг нет (старая база без миграции), не падаем, а считаем 'user'."""
+    r = _role(user)
+    return r in ('moderator', 'admin')
+
+
+def is_admin(user):
+    """root-права: назначение/снятие модераторов, перманентный бан.
+    Только role == 'admin'."""
+    return _role(user) == 'admin'
+
+
+def _role(user):
+    """Безопасно достаёт role из user-записи. None → 'user'-эквивалент."""
+    if not user:
+        return 'user'
+    try:
+        return user['role'] or 'user'
+    except (KeyError, IndexError):
+        # На случай базы без миграции 023 — считается обычным пользователем,
+        # чтобы сайт не падал, а панель просто была недоступна.
+        return 'user'
+
+
 def is_blocked(conn, user_a_id, user_b_id):
     """Проверяет взаимную или одностороннюю блокировку между двумя пользователями."""
     if not user_a_id or not user_b_id or user_a_id == user_b_id:
@@ -329,6 +359,15 @@ def _nav_counts(user_id):
     return row[0], row[1], row[2]
 
 
+def _pending_reports_count():
+    """Сколько жалоб ждут разбора (status='open'). Для бейджа в нав-баре —
+    чтобы модератор видел очередь не заходя на /moderation. Вызывается только
+    для is_moderator (см. inject_current_user), анонимам/юзерам счёт не нужен."""
+    return get_db().execute(
+        "SELECT COUNT(*) FROM reports WHERE status = 'open'"
+    ).fetchone()[0]
+
+
 @app.context_processor
 def inject_current_user():
     """Делает current_user() и счётчики меню доступными во ВСЕХ шаблонах."""
@@ -337,12 +376,17 @@ def inject_current_user():
         incoming, unread_notif, unread_msg = _nav_counts(user['id'])
     else:
         incoming, unread_notif, unread_msg = 0, 0, 0
+    mod = is_moderator(user)
+    pending_reports = _pending_reports_count() if mod else 0
     return {
         'current_user': user,
         'incoming_requests': incoming,
         'unread_notifications': unread_notif,
         'unread_messages': unread_msg,
         'nav_sig': f'{incoming}-{unread_notif}-{unread_msg}',
+        'is_moderator': mod,
+        'is_admin': is_admin(user),
+        'pending_reports': pending_reports,
     }
 
 
@@ -2269,6 +2313,205 @@ def report():
         label=label, reasons=REPORT_REASONS,
         done=request.args.get('done') == '1', error=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Vодераторская панель.
+#
+# /moderation (GET)            — очередь жалоб (open первыми), moderator+;
+#                                иначе явный 403 (не редирект — чтобы было
+#                                понятно «нет прав», а не «ой, вход»).
+# /moderation/<id>/resolve      — закрыть жалобу как обоснованную ('reviewed'):
+#                                модератор принял меры (скрыл контент и т.п.).
+# /moderation/<id>/dismiss      — отклонить жалобу ('dismissed'):
+#                                нарушения нет, контент остаётся.
+# Оба POST-роута требуют CSRF (как все POST в проекте), пишут resolved_by
+# и resolved_at (аудит), 404 на несуществующую жалобу, 403 на уже закрытую
+# (повторно разбирать нельзя — это не undo). v1 не делает скрытие контента
+# и муты/баны — это follow-up по roadmap.md (SAFE-10/SAFE-06 hidden flag).
+# ---------------------------------------------------------------------------
+
+@app.route('/moderation')
+def moderation():
+    """Очередь жалоб для модератора: open первыми, потом dismissed/reviewed.
+
+    Список берётся ОДНИМ запросом с LEFT JOIN users дважды: reporter (кто
+    пожаловался) и author (на чей контент — владельца поста/коммента/профиля).
+    target_label — человекочитаемое описание объекта ('публикация #12 ...'
+    и т.п.), собирается в Python после fetchall: типов три, на SQL это
+    был бы громоздкий UNION. Пагинации пока нет — жалобы копятся медленно,
+    а закрытые висеть в очереди не должны (фильтр ?status=open вынесен
+    отдельной ссылкой сверху)."""
+    user = current_user()
+    if not is_moderator(user):
+        abort(403)
+
+    conn = get_db()
+    status = request.args.get('status', 'open').strip()
+    if status not in ('open', 'reviewed', 'dismissed', 'all'):
+        status = 'open'
+
+    if status == 'all':
+        rows = conn.execute('''
+            SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
+                   r.created_at, r.resolved_by, r.resolved_at,
+                   reporter.username AS reporter_username,
+                   reporter.full_name AS reporter_full_name,
+                   author.username   AS author_username,
+                   author.full_name   AS author_full_name
+            FROM reports r
+            LEFT JOIN users reporter ON reporter.id = r.reporter_id
+            LEFT JOIN users author   ON author.id = r.target_id
+                              AND r.target_type = 'profile'
+            ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END,
+                     r.created_at DESC
+        ''').fetchall()
+    else:
+        rows = conn.execute('''
+            SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
+                   r.created_at, r.resolved_by, r.resolved_at,
+                   reporter.username AS reporter_username,
+                   reporter.full_name AS reporter_full_name,
+                   author.username   AS author_username,
+                   author.full_name   AS author_full_name
+            FROM reports r
+            LEFT JOIN users reporter ON reporter.id = r.reporter_id
+            LEFT JOIN users author   ON author.id = r.target_id
+                              AND r.target_type = 'profile'
+            WHERE r.status = ?
+            ORDER BY r.created_at DESC
+        ''', (status,)).fetchall()
+
+    # Дополняем каждую строку человекочитаемым описанием объекта жалобы.
+    # Для post/comment тянем превью содержимого; для profile author уже
+    # пришёл из JOIN выше. N+1 здесь оправдано: жалоб в очереди немного,
+    # а единый SELECT со всеми превью трёх таблиц был бы нечитаемым.
+    reports = []
+    for r in rows:
+        target = _describe_report_target(conn, r['target_type'], r['target_id'])
+        reports.append({
+            'id': r['id'],
+            'target_type': r['target_type'],
+            'target_id': r['target_id'],
+            'reason': r['reason'],
+            'status': r['status'],
+            'created_at': r['created_at'],
+            'resolved_by': r['resolved_by'],
+            'resolved_at': r['resolved_at'],
+            'reporter_username': r['reporter_username'],
+            'reporter_full_name': r['reporter_full_name'],
+            'author_username': r['author_username'],
+            'author_full_name': r['author_full_name'],
+            'target_label': target,
+        })
+
+    counts = conn.execute('''
+        SELECT
+            SUM(CASE WHEN status='open' THEN 1 ELSE 0 END)      AS open,
+            SUM(CASE WHEN status='reviewed' THEN 1 ELSE 0 END)  AS reviewed,
+            SUM(CASE WHEN status='dismissed' THEN 1 ELSE 0 END) AS dismissed,
+            COUNT(*) AS total
+        FROM reports
+    ''').fetchone()
+
+    return render_template(
+        'moderation.html', reports=reports, status=status, counts=counts,
+    )
+
+
+def _describe_report_target(conn, target_type, target_id):
+    """Описание объекта жалобы для таблицы в /moderation.
+
+    Возвращает dict с ключами: kind (подпись), text (превью содержимого или
+    имя пользователя), href (ссылка на объект в сайте — чтобы модератор
+    мог одним кликом посмотреть контекст). Для несуществующего объекта
+    (например, пост удалили уже после жалобы) — пометку «удалён», чтобы
+    модератор понимал, что разбирать, по сути, нечего → dismiss."""
+    if target_type == 'post':
+        row = conn.execute(
+            'SELECT id, user_id, content FROM posts WHERE id = ?',
+            (target_id,),
+        ).fetchone()
+        if not row:
+            return {'kind': 'публикация', 'text': '(удалён)',
+                    'href': None}
+        text = (row['content'] or '').strip().replace('\n', ' ')
+        if len(text) > 120:
+            text = text[:120].rstrip() + '…'
+        return {'kind': 'публикация', 'text': text,
+                'href': url_for('post_detail', post_id=row['id'])}
+    if target_type == 'comment':
+        row = conn.execute(
+            'SELECT id, post_id, user_id, content FROM comments WHERE id = ?',
+            (target_id,),
+        ).fetchone()
+        if not row:
+            return {'kind': 'комментарий', 'text': '(удалён)',
+                    'href': None}
+        text = (row['content'] or '').strip().replace('\n', ' ')
+        if len(text) > 120:
+            text = text[:120].rstrip() + '…'
+        return {'kind': f'комментарий к посту #{row["post_id"]}',
+                'text': text,
+                'href': url_for('post_detail', post_id=row['post_id'])}
+    # profile
+    row = conn.execute(
+        'SELECT id, username, full_name FROM users WHERE id = ?',
+        (target_id,),
+    ).fetchone()
+    if not row:
+        return {'kind': 'профиль', 'text': '(удалён)', 'href': None}
+    return {'kind': 'профиль',
+            'text': f'{row["full_name"]} (@{row["username"]})',
+            'href': url_for('profile', username=row['username'])}
+
+
+def _close_report(report_id, new_status):
+    """Общая логика resolve/dismiss: проверка прав, существования, статуса,
+    запись аудита. Возвращает (response_or_redirect, status_code).
+
+    new_status: 'reviewed' (resolve) или 'dismissed' (dismiss). Повторно
+    закрывать уже закрытую жалобу нельзя — это не undo (нужно явно поднять
+    её обратно в 'open', если такая механика понадобится, а пока — no-op)."""
+    user = current_user()
+    if not is_moderator(user):
+        abort(403)
+
+    conn = get_db()
+    row = conn.execute(
+        'SELECT id, status FROM reports WHERE id = ?', (report_id,)
+    ).fetchone()
+    if not row:
+        abort(404)
+    if row['status'] != 'open':
+        # Уже закрыта — не падаем, но и не меняем. PRG обратно на панель
+        # с ?done=already-closed, чтобы UI показал, что действие осмысленно
+        # только для открытых жалоб.
+        return redirect(url_for('moderation', done='already-closed'))
+
+    conn.execute(
+        'UPDATE reports SET status = ?, resolved_by = ?, resolved_at = ? '
+        'WHERE id = ?',
+        (new_status, user['id'],
+         datetime.now().isoformat(timespec='seconds'), report_id),
+    )
+    conn.commit()
+    return redirect(url_for('moderation', done='closed'))
+
+
+@app.route('/moderation/<int:report_id>/resolve', methods=['POST'])
+def moderation_resolve(report_id):
+    """Закрыть жалобу как обоснованную (status='reviewed'): модератор
+    принял меры (в v1 — просто фиксирует решение; скрытие контента —
+    follow-up SAFE-10/SAFE-06 hidden flag). CSRF — общий before_request."""
+    return _close_report(report_id, 'reviewed')
+
+
+@app.route('/moderation/<int:report_id>/dismiss', methods=['POST'])
+def moderation_dismiss(report_id):
+    """Отклонить жалобу (status='dismissed'): нарушения нет, контент
+    остаётся. CSRF — общий before_request."""
+    return _close_report(report_id, 'dismissed')
 
 
 @app.route('/profile/<username>')
