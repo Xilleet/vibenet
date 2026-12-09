@@ -1,0 +1,70 @@
+{% extends 'base.html' %}
+{% block title %}Активные сеансы · VibeNet{% endblock %}
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-8">
+    <a href="{{ url_for('feed') }}"
+       class="text-sm text-gray-400 hover:text-[#0077FF] transition">← Назад</a>
+    <div class="mt-4 bg-white rounded-2xl border border-gray-200/80 shadow-sm p-6">
+        <h1 class="text-xl font-semibold text-gray-900">Активные сеансы</h1>
+        <p class="mt-2 text-sm text-gray-500 leading-relaxed">
+            Вы вошли в VibeNet на этом устройстве. Если когда-то логинились
+            на других — телефоне, чужом компьютере, забытом вкладке — они
+            всё ещё могут быть активны.
+        </p>
+
+        {% if done == 'revoked' %}
+        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 rounded-lg px-3 py-2">
+            Все остальные сеансы завершены. Это устройство осталось активным.
+        </p>
+        {% endif %}
+
+        <div class="mt-4 rounded-lg bg-gray-50 border border-gray-100 px-4 py-3 text-sm">
+            <div class="flex items-center justify-between">
+                <span class="text-gray-600">Это устройство</span>
+                <span class="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                    Активно
+                </span>
+            </div>
+            <p class="mt-1 text-xs text-gray-400">
+                Версия сеанса: <code class="font-mono">{{ session_version }}</code>
+            </p>
+        </div>
+
+        <p class="mt-4 text-xs text-gray-400 leading-relaxed">
+            «Завершить все остальные сеансы» инвалидирует cookie-сессии на всех
+            устройствах, кроме этого. Украденная на чужом компе cookie после этого
+            перестанет работать при следующем запросе.
+        </p>
+
+        <form method="post"
+              action="{{ url_for('settings_sessions_revoke_all') }}"
+              class="mt-5"
+              onsubmit="return confirm('Завершить все сеансы, кроме этого? На других устройствах потребуется войти заново.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit"
+                    class="w-full bg-[#0077FF] hover:bg-[#0066DD] text-white text-sm font-medium px-4 py-2 rounded-xl transition">
+                Завершить все остальные сеансы
+            </button>
+        </form>
+
+        <hr class="my-5 border-gray-100">
+
+        <p class="text-xs text-gray-400 leading-relaxed">
+            Также рекомендуем выйти с этого устройства после завершения остальных:
+        </p>
+        <form action="{{ url_for('logout') }}" method="post" class="mt-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit"
+                    class="w-full bg-white hover:bg-gray-50 text-gray-700 text-sm font-medium px-4 py-2 rounded-xl border border-gray-200 transition">
+                Выйти с этого устройства
+            </button>
+        </form>
+
+        <p class="mt-5 text-xs text-gray-400">
+            <a href="{{ url_for('settings_privacy') }}"
+               class="text-[#0077FF] hover:underline">Настройки приватности</a>
+        </p>
+    </div>
+</div>
+{% endblock %}

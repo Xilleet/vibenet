@@ -2301,3 +2301,231 @@ def test_migrations_024_idempotent(client):
     assert col[3] == 1        # notnull
     assert col[4] is not None  # dflt_value
 
+
+# ---------------------------------------------------------------------------
+# 19. Завершение всех активных сессий
+#     (users.session_version + проверка в current_user + revoke-all)
+#
+# Механика: при login в сессию пишется session_version из БД. POST
+# /settings/sessions/revoke-all инкрементирует users.session_version и
+# перештамповывает текущую сессию. Все сессии со старой версией при
+# следующем current_user() видят рассинхрон и сбрасываются. Без server-side
+# session store — через одну числовую колонку.
+#
+# «Украденная cookie» симулируется вторым test client с session_transaction:
+# туда явно кладётся user_id и старая session_version, как будто cookie
+# была выдана до revoke.
+# ---------------------------------------------------------------------------
+
+def _session_version(username):
+    """Читает users.session_version прямо из БД."""
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT session_version FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    conn.close()
+    return row['session_version']
+
+
+def test_session_version_default_zero_after_migration(client):
+    """Миграция 025: всем существующим пользователям session_version=0."""
+    conn = db.connect_db()
+    rows = conn.execute('SELECT username, session_version FROM users').fetchall()
+    conn.close()
+    for r in rows:
+        assert r['session_version'] == 0
+
+
+def test_login_stores_session_version_in_cookie(client):
+    """После входа в session лежит session_version, совпадающая с БД."""
+    login(client, 'ivan', 'ivan123')
+    with client.session_transaction() as sess:
+        assert sess.get('user_id') == 1
+        assert sess.get('session_version') == 0  # БД-дефолт после миграции
+    assert _session_version('ivan') == 0
+
+
+def test_revoke_all_increments_session_version(client):
+    """POST /settings/sessions/revoke-all инкрементирует users.session_version."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/settings/sessions/revoke-all', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Все остальные сеансы завершены' in resp.get_data(as_text=True)
+    assert _session_version('ivan') == 1
+
+
+def test_revoke_all_keeps_current_session_alive(client):
+    """Текущая сессия после revoke-all остаётся в залоге — версия перештампована."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    # Сессия обновлена до новой версии.
+    with client.session_transaction() as sess:
+        assert sess.get('session_version') == 1
+    # current_user() валиден — запрос к защищённой странице проходит.
+    resp = client.get('/settings/sessions')
+    assert resp.status_code == 200
+    assert 'активно' in resp.get_data(as_text=True)
+
+
+def test_stale_session_is_invalidated_after_revoke(client):
+    """«Украденная cookie» (старая session_version) сбрасывается при следующем
+    запросе — current_user() возвращает None, require_auth редиректит на /login.
+    Поведение стабильно: второй запрос той же чужой куки тоже редиректит —
+    сессия не «самовосстанавливается», а остаётся невалидной."""
+    # Иван логинится на «своём» устройстве.
+    login(client, 'ivan', 'ivan123')
+    # Иван нажимает revoke-all — версия в БД становится 1.
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    # Симулируем чужую украденную cookie: второй test client с user_id=1
+    # и старой session_version=0 (как было до revoke).
+    stolen = app.test_client()
+    stolen.get('/')  # инициализируем сессию для CSRF
+    with stolen.session_transaction() as sess:
+        sess['user_id'] = 1
+        sess['session_version'] = 0  # устаревшая
+        sess['csrf_token'] = 'stale-token'
+    # Чужая cookie лезет на защищённую страницу — current_user() видит
+    # рассинхрон (0 < 1), возвращает None, require_auth редиректит.
+    resp = stolen.get('/settings/sessions')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+    # Повторный запрос той же чужой куки — тоже редирект (не восстановилась).
+    resp2 = stolen.get('/profile/ivan')
+    assert resp2.status_code == 302
+    assert '/login' in resp2.headers['Location']
+
+
+def test_stale_session_on_feed_shows_welcome(client):
+    """Та же украденная cookie на / (публичный эндпоинт) — welcome, не лента."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    stolen = app.test_client()
+    stolen.get('/')
+    with stolen.session_transaction() as sess:
+        sess['user_id'] = 1
+        sess['session_version'] = 0
+    # /feed публичный, но current_user() вернёт None (рассинхрон) → welcome.
+    resp = stolen.get('/')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'welcome' in html.lower() or 'Войти' in html or 'Регистрация' in html
+
+
+def test_revoke_all_requires_auth(client):
+    """Аноним с валидным CSRF → редирект на /login (require_auth).
+    Без CSRF был бы 400 — но это проверяет test_revoke_all_requires_csrf,
+    здесь же именно auth-проверка, поэтому токен отправляем."""
+    token = csrf(client)
+    resp = client.post('/settings/sessions/revoke-all', data={
+        'csrf_token': token,
+    })
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_revoke_all_requires_csrf(client):
+    """POST без CSRF-токена → 400 (общий before_request, CSRF раньше auth).
+    Это же правило для анонима: нет токена → 400, не 302."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.post('/settings/sessions/revoke-all', data={})
+    assert resp.status_code == 400
+    # Версия не изменилась — инкремент не выполнился.
+    assert _session_version('ivan') == 0
+
+
+def test_settings_sessions_page_requires_auth(client):
+    """GET /settings/sessions анониму недоступен — редирект."""
+    resp = client.get('/settings/sessions')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_settings_sessions_page_visible_to_user(client):
+    """Залогиненный видит страницу с кнопкой и своей версией сеанса."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.get('/settings/sessions')
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'Активные сеансы' in html
+    assert 'Завершить все остальные сеансы' in html
+    assert 'Версия сеанса:' in html
+
+
+def test_multiple_revoke_all_chains_correctly(client):
+    """Последовательные revoke-all корректно инкрементируют версию.
+    Каждый следующий revoke валит сессии, перештампованные предыдущим —
+    но текущая получает свежую версию и живёт."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    assert _session_version('ivan') == 1
+    with client.session_transaction() as sess:
+        assert sess['session_version'] == 1
+    # Второй revoke — версия 2.
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    assert _session_version('ivan') == 2
+    with client.session_transaction() as sess:
+        assert sess['session_version'] == 2
+    # Третий — версия 3.
+    token = csrf(client)
+    client.post('/settings/sessions/revoke-all', data={'csrf_token': token})
+    assert _session_version('ivan') == 3
+    # Текущая сессия всё ещё валидна.
+    resp = client.get('/settings/sessions')
+    assert resp.status_code == 200
+
+
+def test_logout_clears_session_version_too(client):
+    """После logout session_version в cookie отсутствует — как и user_id."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/logout', data={'csrf_token': token})
+    with client.session_transaction() as sess:
+        assert 'user_id' not in sess
+        assert 'session_version' not in sess
+
+
+def test_footer_has_sessions_link_for_logged_in(client):
+    """В футере залогиненного есть ссылка на /settings/sessions."""
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    assert '/settings/sessions' in html
+    assert 'Активные сеансы' in html
+
+
+def test_footer_no_sessions_link_for_anon(client):
+    """Анониму ссылка на сессии не видна."""
+    html = client.get('/').get_data(as_text=True)
+    # /settings/sessions не должно быть в футере (анониму футер-ссылок нет).
+    assert '/settings/sessions' not in html
+
+
+def test_revoke_all_page_shows_done_notice(client):
+    """После revoke-all PRG ведёт на ?done=revoked, показывается уведомление."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/settings/sessions/revoke-all', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'Все остальные сеансы завершены' in resp.get_data(as_text=True)
+
+
+def test_migrations_025_idempotent(client):
+    """Повторный запуск migrate.run() не ломает колонку (DEFAULT 0 сохраняется)."""
+    migrate.run()
+    conn = db.connect_db()
+    cols = conn.execute('PRAGMA table_info(users)').fetchall()
+    conn.close()
+    col = next((c for c in cols if c[1] == 'session_version'), None)
+    assert col is not None
+    assert col[3] == 1         # notnull
+    assert col[4] is not None  # dflt_value
+
+

@@ -231,7 +231,16 @@ def current_user():
     """Возвращает текущего пользователя (dict-like Row) или None.
 
     Результат кэшируется в flask.g: сколько бы раз за запрос его ни
-    вызвали (в маршруте и в context_processor) — в базу уйдёт один SELECT."""
+    вызвали (в маршруте и в context_processor) — в базу уйдёт один SELECT.
+
+    Заодно проверяет session_version. При входе в сессию кладётся
+    текущий users.session_version; если после этого кто-то инкрементировал
+    версию (POST /settings/sessions/revoke-all), эта cookie устарела —
+    session.clear(), пользователь становится анонимом. Так «завершить все
+    остальные сеансы» реально выкидывает устаревшие cookie при следующем
+    запросе, без server-side session store. Проверка едет в current_user(),
+    а не отдельным before_request: SELECT * FROM users и так уже здесь,
+    лишний запрос на каждый request не нужен."""
     if 'current_user' in g:
         return g.current_user
 
@@ -241,6 +250,22 @@ def current_user():
         user = get_db().execute(
             'SELECT * FROM users WHERE id = ?', (user_id,)
         ).fetchone()
+        if user:
+            # Сравниваем версию в сессии с актуальной из БД. Старая cookie
+            # имеет session_version < текущей — значит, был revoke-all после
+            # её выдачи. session_version может отсутствовать в сессии
+            # (cookie, выданная до миграции 025) — трактуем как 0, что
+            # корректно валит её, как только хоть один revoke случится.
+            db_ver = user['session_version'] if 'session_version' in user.keys() else 0
+            sess_ver = session.get('session_version', 0)
+            if sess_ver < db_ver:
+                # Сессия устарела — сбрасываем. Не abort(403) и не redirect,
+                # чтобы behaviour совпадало с обычным «никто не залогинен»:
+                # require_auth сам перенаправит анонима на /login, а /feed
+                # покажет welcome. current_user() вернёт None.
+                session.clear()
+                g.current_user = None
+                return None
     g.current_user = user
     return user
 
@@ -1852,6 +1877,84 @@ def settings_privacy():
     )
 
 
+# ---------------------------------------------------------------------------
+# Завершение всех активных сессий.
+#
+# POST /settings/sessions/revoke-all — инкремент users.session_version и
+# перештамповка ТЕКУЩЕЙ сессии новым значением. Все остальные cookie
+# (украденная на другом устройстве, забытый логин на чужом компе) при
+# следующем запросе видят рассинхрон session_version < db_version в
+# current_user() и сбрасываются. Текущий браузер остаётся в залоге.
+#
+# GET /settings/sessions — страница с кнопкой. Без server-side session
+# store (он — SAFE-14, P1, M) мы не можем перечислить конкретные
+# устройства/IP/время последней активности; честно пишем об этом.
+# ---------------------------------------------------------------------------
+
+@app.route('/settings/sessions', methods=['GET'])
+def settings_sessions():
+    """Страница управления сессиями: пока только «выйти на всех устройствах».
+
+    SAFE-14 (P1, M) разовьёт в список устройств с IP/UA/last_seen и
+    точечный revoke по каждой; для этого потребуется server-side session
+    store (таблица sessions с token + metadata). Здесь — только глобальный
+    kill-switch через session_version."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    conn = get_db()
+    row = conn.execute(
+        'SELECT session_version FROM users WHERE id = ?', (user['id'],)
+    ).fetchone()
+    return render_template(
+        'settings_sessions.html',
+        session_version=row['session_version'] if row else 0,
+        done=request.args.get('done'),
+    )
+
+
+@app.route('/settings/sessions/revoke-all', methods=['POST'])
+def settings_sessions_revoke_all():
+    """Завершить все активные сессии, КРОМЕ текущей.
+
+    Инкремент users.session_version → все сессии со старой версией
+    (включая эту) становятся «устаревшими» по проверке в current_user().
+    Но текущую мы сразу перештамповываем новым значением, поэтому она
+    живёт. CSRF — общий before_request. PRG обратно на /settings/sessions."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    conn = get_db()
+    # Атомарный инкремент + чтение нового значения одним запросом.
+    # RETURNING поддержано в SQLite 3.35+ (2021), Flask/Python в проде
+    # достаточно свежие; на dev-sqlite тоже работает. Запасной вариант —
+    # два запроса (UPDATE ... ; SELECT ...), но RETURNING честнее в
+    # многопотоке (никто не вклинит инкремент между ними).
+    # conn.close() НЕ зовём — get_db() кэширует соединение в flask.g,
+    # teardown_appcontext(close_db) закроет в конце запроса. Явный close
+    # здесь ломал бы последующие get_db() в context_processor.
+    row = conn.execute(
+        'UPDATE users SET session_version = session_version + 1 '
+        'WHERE id = ? RETURNING session_version',
+        (user['id'],),
+    ).fetchone()
+    new_version = row[0] if row else None
+    conn.commit()
+    if new_version is None:
+        # Пользователя нет в БД (удалён между current_user() и UPDATE) —
+        # просто выходим. Сессия при следующем запросе сама сбросится.
+        session.clear()
+        return redirect(url_for('feed'))
+    # Перештамповка текущей сессии — она остаётся в залоге.
+    # user_id уже есть в сессии; обновляем только версию.
+    session['session_version'] = new_version
+    # Сбрасываем g.current_user, чтобы inject_current_user на этом же
+    # запросе не подсунул стейт с устаревшей версией (кэш во flask.g
+    # мог быть заполнен до инкремента, если current_user() уже звался).
+    g.current_user = None
+    return redirect(url_for('settings_sessions', done='revoked'))
+
+
 # Редактируемые поля блока «Подробная информация». Ключ field
 # прошит в этом словаре, поэтому подстановка {field} в SQL ниже безопасна —
 # пользовательский ввод туда не попадает, только значения из whitelist.
@@ -2986,8 +3089,12 @@ def login():
         # не может подсунуть жертве известную ему cookie и ехать на ней после
         # логина. Старая сессия (в т.ч. csrf_token) сбрасывается, csrf_protect
         # перевыпустит токен на следующем запросе.
+        # SAFE-15: заодно фиксируем session_version из БД — будущие revoke-all
+        # инкрементируют users.session_version, и эта сессия (со старой версией)
+        # будет сброшена validate_session_version при следующем запросе.
         session.clear()
         session['user_id'] = user['id']
+        session['session_version'] = user['session_version'] if 'session_version' in user.keys() else 0
         return redirect(url_for('feed'))
 
     return render_template('login.html')
