@@ -323,6 +323,21 @@ def is_blocked_by(conn, blocker_id, blocked_id):
     ''', (blocker_id, blocked_id)).fetchone()
     return row is not None
 
+
+def is_muted_by(conn, muter_id, muted_id):
+    """Проверяет, скрыл ли muter_id пользователя muted_id.
+
+    Односторонний: возвращает True только если muter скрыл muted. Обратное
+    направление (muted скрыл muter) тут не проверяется — для feed-фильтра
+    это и не нужно (фильтруем по 'кого скрыл Я', а не 'кто скрыл меня')."""
+    if not muter_id or not muted_id or muter_id == muted_id:
+        return False
+    row = conn.execute(
+        'SELECT 1 FROM user_mutes WHERE muter_id = ? AND muted_id = ? LIMIT 1',
+        (muter_id, muted_id),
+    ).fetchone()
+    return row is not None
+
 def friendship_state(conn, viewer_id, other_id):
     """Состояние дружбы между двумя людьми — ОДНИМ запросом в обе стороны.
 
@@ -786,6 +801,23 @@ def feed():
         '''
         block_params = (viewer_id, viewer_id)
 
+    # Mute-фильтр. Односторонний — скрывает только тех, кого
+    # скрыл Я. В отличие от block (двусторонний, UNION оба направления),
+    # mute не имеет зеркального направления: если B скрыл A, осты B видны в ленте A
+    # Фильтруем «чьи посты Я не хочу видеть» = SELECT muted_id WHERE muter=me.
+    mute_sql = ''
+    mute_params = ()
+    if viewer_id:
+        mute_sql = '''
+            AND posts.user_id NOT IN (
+                SELECT muted_id FROM user_mutes WHERE muter_id = ?
+            )
+        '''
+        mute_params = (viewer_id,)
+
+    hide_sql = f'{block_sql} {mute_sql}'
+    hide_params = (*block_params, *mute_params)
+
     if tab == 'friends':
         where_sql = f'''
             WHERE (posts.user_id = ?
@@ -793,12 +825,12 @@ def feed():
                    SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END
                    FROM friendships
                    WHERE status = 'accepted' AND (requester_id = ? OR addressee_id = ?)
-               )) {block_sql}
+               )) {hide_sql}
         '''
-        filter_params = (viewer_id, viewer_id, viewer_id, viewer_id, *block_params)
+        filter_params = (viewer_id, viewer_id, viewer_id, viewer_id, *hide_params)
     else:
-        where_sql = f'WHERE 1=1 {block_sql}' if block_sql else ''
-        filter_params = block_params
+        where_sql = f'WHERE 1=1 {hide_sql}' if hide_sql else ''
+        filter_params = hide_params
 
     conn = get_db()
     total = conn.execute(
@@ -2353,6 +2385,71 @@ def toggle_block(username):
     return redirect(url_for('profile', username=username))
 
 
+@app.route('/mute/<username>', methods=['POST'])
+def toggle_mute(username):
+    """Скрыть/показать пользователя. Односторонний toggle.
+
+    Mute ≠ Block: не разрывает дружбу, не мешает переписке, не скрывает
+    контент при прямом заходе на профиль. Только убирает посты этого
+    пользователя из МОЕЙ ленты (feed all + friends). Если был friend —
+    остаётся friend; если потом un-mute — посты снова в ленте."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        abort(404)
+    if target['id'] == user['id']:
+        abort(403)
+
+    if is_muted_by(conn, user['id'], target['id']):
+        conn.execute(
+            'DELETE FROM user_mutes WHERE muter_id = ? AND muted_id = ?',
+            (user['id'], target['id'])
+        )
+    else:
+        conn.execute(
+            'INSERT INTO user_mutes (muter_id, muted_id, created_at) '
+            'VALUES (?, ?, ?)',
+            (user['id'], target['id'],
+             datetime.now().isoformat(timespec='seconds'))
+        )
+    conn.commit()
+    return redirect(url_for('profile', username=username))
+
+
+@app.route('/settings/mutes', methods=['GET'])
+def settings_mutes():
+    """Список скрытых пользователей с кнопкой «Показать».
+
+    Одностраничный список: кто скрыт, когда, и un-mute. Дружба и блокировки
+    тут не учитываются — только mute. Если скрытый пользователь удалён из
+    БД (account deletion в будущем), его посты и так не появятся, но строка
+    в user_mutes останется; LEFT JOIN + WHERE users.id IS NOT NULL
+    отфильтрует такие призраки."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+    conn = get_db()
+    muted = conn.execute('''
+        SELECT user_mutes.muted_id, user_mutes.created_at,
+               users.username, users.full_name, users.avatar_path
+        FROM user_mutes
+        LEFT JOIN users ON users.id = user_mutes.muted_id
+        WHERE user_mutes.muter_id = ?
+          AND users.id IS NOT NULL
+        ORDER BY user_mutes.created_at DESC
+    ''', (user['id'],)).fetchall()
+    return render_template(
+        'settings_mutes.html', muted=muted,
+        done=request.args.get('done'),
+    )
+
+
 @app.route('/report', methods=['GET', 'POST'])
 def report():
     """Жалоба на публикацию/комментарий/профиль.
@@ -2662,6 +2759,7 @@ def profile(username):
 
     am_blocking = is_blocked_by(conn, viewer_id, user['id'])
     is_blocking_me = is_blocked_by(conn, user['id'], viewer_id)
+    am_muting = is_muted_by(conn, viewer_id, user['id'])
 
     # Если кто-то заблокирован, посты стены не загружаем
     if am_blocking or is_blocking_me:
@@ -2730,6 +2828,7 @@ def profile(username):
         pinned_post_id=user['pinned_post_id'],
         am_blocking=am_blocking,
         is_blocking_me=is_blocking_me,
+        am_muting=am_muting,
     )
 
 # ---------------------------------------------------------------------------

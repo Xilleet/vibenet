@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block title %}Скрытые пользователи · VibeNet{% endblock %}
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-8">
+    <a href="{{ url_for('feed') }}"
+       class="text-sm text-gray-400 hover:text-[#0077FF] transition">← Назад</a>
+    <div class="mt-4 bg-white rounded-2xl border border-gray-200/80 shadow-sm p-6">
+        <h1 class="text-xl font-semibold text-gray-900">Скрытые пользователи</h1>
+        <p class="mt-2 text-sm text-gray-500 leading-relaxed">
+            Посты этих людей не появляются в вашей ленте. Скрытие
+            одностороннее: дружба и переписка не затрагиваются, контент
+            виден при прямом заходе на профиль.
+        </p>
+
+        {% if done == 'unmuted' %}
+        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 rounded-lg px-3 py-2">
+            Пользователь снова виден в ленте.
+        </p>
+        {% endif %}
+
+        {% if muted %}
+        <ul class="mt-4 divide-y divide-gray-100">
+            {% for m in muted %}
+            <li class="flex items-center gap-3 py-3">
+                {% with av_user=m, av_size='w-10 h-10 text-sm' %}
+                {% include '_avatar.html' %}
+                {% endwith %}
+                <div class="min-w-0 flex-1">
+                    <a href="{{ url_for('profile', username=m.username) }}"
+                       class="font-medium text-sm hover:text-[#0077FF]">{{ m.full_name }}</a>
+                    <p class="text-xs text-gray-400">@{{ m.username }} · скрыт {{ m.created_at | short_dt }}</p>
+                </div>
+                <form action="{{ url_for('toggle_mute', username=m.username) }}" method="post" class="shrink-0">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit"
+                            class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
+                        Показать
+                    </button>
+                </form>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <div class="mt-6 text-center py-10 text-gray-400 text-sm">
+            Список пуст — вы никого не скрывали.
+        </div>
+        {% endif %}
+
+        <p class="mt-6 text-xs text-gray-400">
+            <a href="{{ url_for('settings_privacy') }}"
+               class="text-[#0077FF] hover:underline">Настройки приватности</a>
+            ·
+            <a href="{{ url_for('settings_sessions') }}"
+               class="text-[#0077FF] hover:underline">Активные сеансы</a>
+        </p>
+    </div>
+</div>
+{% endblock %}

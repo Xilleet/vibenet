@@ -2368,7 +2368,7 @@ def test_revoke_all_keeps_current_session_alive(client):
     # current_user() валиден — запрос к защищённой странице проходит.
     resp = client.get('/settings/sessions')
     assert resp.status_code == 200
-    assert 'активно' in resp.get_data(as_text=True)
+    assert 'Активно' in resp.get_data(as_text=True)
 
 
 def test_stale_session_is_invalidated_after_revoke(client):
@@ -2527,5 +2527,301 @@ def test_migrations_025_idempotent(client):
     assert col is not None
     assert col[3] == 1         # notnull
     assert col[4] is not None  # dflt_value
+
+
+# ---------------------------------------------------------------------------
+# 20. Cкрытие отдельных пользователей (Mute)
+#     (user_mutes, односторонний feed-фильтр, toggle /mute/<username>,
+#      список /settings/mutes; не разрывает дружбу, не скрывает стену)
+#
+# Mute ≠ Block: block (SAFE-01) двусторонний и скрывает контент везде;
+# mute односторонний и убирает посты ТОЛЬКО из моей ленты. Дружба, переписка
+# и стена при прямом заходе — не затрагиваются.
+# ---------------------------------------------------------------------------
+
+def _mute(client, muter_username, muted_username):
+    """Логинится как muter и шлёт POST /mute/<muted>. Возвращает response."""
+    login(client, muter_username, muter_username + '123')
+    token = csrf(client)
+    return client.post(f'/mute/{muted_username}', data={
+        'csrf_token': token,
+    }, follow_redirects=True)
+
+
+def _is_muted(muter_username, muted_username):
+    """Читает user_mutes прямо из БД — проверяет факт mute."""
+    conn = db.connect_db()
+    muter = conn.execute(
+        'SELECT id FROM users WHERE username = ?', (muter_username,)
+    ).fetchone()
+    muted = conn.execute(
+        'SELECT id FROM users WHERE username = ?', (muted_username,)
+    ).fetchone()
+    if not muter or not muted:
+        conn.close()
+        return False
+    row = conn.execute(
+        'SELECT 1 FROM user_mutes WHERE muter_id = ? AND muted_id = ?',
+        (muter['id'], muted['id']),
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def test_mute_hides_posts_from_feed(client):
+    """Мария скрывает Ивана — его посты исчезают из её ленты (tab=all)."""
+    _mute(client, 'maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    html = client.get('/').get_data(as_text=True)
+    # Посты Ивана (из сидов 001: «Только что поднял Flask», «Кто-нибудь пробовал HTMX»)
+    # не должны появиться в ленте Марии.
+    assert 'поднял Flask' not in html
+    assert 'HTMX для лайков' not in html
+    # Посты самой Марии и Алекса — видны.
+    assert 'редизайн логотипа' in html or 'Мария' in html
+
+
+def test_unmute_restores_posts_in_feed(client):
+    """После un-mute посты снова появляются в ленте."""
+    _mute(client, 'maria', 'ivan')
+    _mute(client, 'maria', 'ivan')  # повторный toggle = un-mute
+    assert not _is_muted('maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    html = client.get('/').get_data(as_text=True)
+    assert 'поднял Flask' in html
+
+
+def test_mute_is_one_way_muter_still_sees_own_feed(client):
+    """Mute односторонний: если A скрыл B, B НЕ видит A в своём muted-списке,
+    и посты A видны в ленте B (B никого не скрывал)."""
+    _mute(client, 'maria', 'ivan')
+    # Заходим как Иван — он никого не скрывал, его лента цела.
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    assert 'редизайн логотипа' in html  # пост Марии виден Ивану
+    # /settings/mutes у Ивана пуст.
+    mutes_html = client.get('/settings/mutes').get_data(as_text=True)
+    assert 'Список пуст' in mutes_html
+
+
+def test_mute_does_not_affect_profile_wall(client):
+    """Mute не скрывает стену при прямом заходе на профиль —
+    можно читать посты скрытого пользователя."""
+    _mute(client, 'maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'поднял Flask' in html  # посты Ивана на его стене видны
+
+
+def test_mute_does_not_break_friendship(client):
+    """Mute не разрывает дружбу — unlike block, который рвёт."""
+    _make_friends('maria', 'ivan')
+    _mute(client, 'maria', 'ivan')
+    # Дружба цела.
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT status FROM friendships WHERE "
+        "(requester_id = 2 AND addressee_id = 1) OR "
+        "(requester_id = 1 AND addressee_id = 2)"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert row['status'] == 'accepted'
+
+
+def test_mute_does_not_block_messaging(client):
+    """Скрытый пользователь всё ещё может писать ЛС (mute ≠ block)."""
+    _mute(client, 'maria', 'ivan')
+    # Мария пишет Ивану — должно пройти (mute не блокирует ЛС).
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'привет, хоть я и скрыла твои посты', 'csrf_token': token,
+    })
+    assert resp.status_code in (200, 302)
+    conn = db.connect_db()
+    n = conn.execute(
+        'SELECT COUNT(*) AS c FROM messages WHERE sender_id=2 AND receiver_id=1'
+    ).fetchone()['c']
+    conn.close()
+    assert n == 1
+
+
+def test_mute_403_on_self(client):
+    """Нельзя скрыть самого себя — 403 (CHECK в схеме + явная проверка в роуте)."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/mute/ivan', data={'csrf_token': token})
+    assert resp.status_code == 403
+
+
+def test_mute_404_on_nonexistent_user(client):
+    """Скрыть несуществующего пользователя → 404."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/mute/nobody_here', data={'csrf_token': token})
+    assert resp.status_code == 404
+
+
+def test_mute_requires_csrf(client):
+    """POST /mute без CSRF → 400 (общий before_request)."""
+    login(client, 'ivan', 'ivan123')
+    resp = client.post('/mute/maria', data={})
+    assert resp.status_code == 400
+    assert not _is_muted('ivan', 'maria')
+
+
+def test_mute_requires_auth(client):
+    """Аноним с валидным CSRF → редирект на /login."""
+    token = csrf(client)
+    resp = client.post('/mute/maria', data={'csrf_token': token})
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_mute_toggle_idempotent(client):
+    """Повторный mute на ту же пару — toggle (un-mute), не ошибка.
+    UNIQUE(muter_id, muted_id) страхует, но роут должен toggle-ить, а не INSERT второй раз."""
+    _mute(client, 'maria', 'ivan')
+    assert _is_muted('maria', 'ivan')
+    _mute(client, 'maria', 'ivan')  # toggle off
+    assert not _is_muted('maria', 'ivan')
+    _mute(client, 'maria', 'ivan')  # toggle on снова
+    assert _is_muted('maria', 'ivan')
+
+
+def test_settings_mutes_page_lists_muted_users(client):
+    """/settings/mutes показывает список скрытых с кнопками «Показать»."""
+    _mute(client, 'maria', 'ivan')
+    _mute(client, 'maria', 'alex')
+    login(client, 'maria', 'maria123')
+    html = client.get('/settings/mutes').get_data(as_text=True)
+    assert '@ivan' in html
+    assert '@alex' in html
+    assert 'Показать' in html
+
+
+def test_settings_mutes_page_empty_state(client):
+    """Пустой список скрытых — friendly empty state."""
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/settings/mutes').get_data(as_text=True)
+    assert 'Список пуст' in html
+
+
+def test_settings_mutes_requires_auth(client):
+    """GET /settings/mutes анониму недоступен."""
+    resp = client.get('/settings/mutes')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+
+
+def test_unmute_from_settings_page(client):
+    """Кнопка «Показать» на /settings/mutes снимает mute (PRG → ?done=unmuted)."""
+    _mute(client, 'maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/mute/ivan', data={'csrf_token': token},
+                       follow_redirects=True)
+    # POST на /mute/ivan редиректит на /profile/ivan (не на /settings/mutes),
+    # но сам факт un-mute проверяем в БД.
+    assert not _is_muted('maria', 'ivan')
+
+
+def test_mute_and_block_coexist(client):
+    """Если и block, и mute — оба фильтра применяются. Block уже скрывает
+    всё, mute избыточен, но не ломает."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/block/ivan', data={'csrf_token': token})
+    client.post('/mute/ivan', data={'csrf_token': token})
+    # Оба фильтра в БД.
+    conn = db.connect_db()
+    blk = conn.execute(
+        'SELECT 1 FROM user_blocks WHERE blocker_id=2 AND blocked_id=1'
+    ).fetchone()
+    mut = conn.execute(
+        'SELECT 1 FROM user_mutes WHERE muter_id=2 AND muted_id=1'
+    ).fetchone()
+    conn.close()
+    assert blk is not None
+    assert mut is not None
+    # Лента Марии не содержит постов Ивана.
+    html = client.get('/').get_data(as_text=True)
+    assert 'поднял Flask' not in html
+
+
+def test_mute_friends_tab_also_filters(client):
+    """Mute работает и в ленте друзей (?tab=friends) — посты скрытого друга не видны."""
+    _make_friends('maria', 'ivan')
+    _mute(client, 'maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    html = client.get('/?tab=friends').get_data(as_text=True)
+    assert 'поднял Flask' not in html
+
+
+def test_profile_shows_unmute_button_when_muted(client):
+    """На профиле скрытого пользователя — кнопка «Показать в ленте»."""
+    _mute(client, 'maria', 'ivan')
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Показать в ленте' in html
+
+
+def test_profile_shows_mute_button_when_not_muted(client):
+    """На профиле нескрытого — «Скрыть из ленты»."""
+    login(client, 'maria', 'maria123')
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Скрыть из ленты' in html
+    assert 'Показать в ленте' not in html
+
+
+def test_mute_hidden_when_blocked(client):
+    """Если уже заблокировал — кнопку mute не показываем (block уже скрыл всё,
+    mute избыточен и путает UX)."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/block/ivan', data={'csrf_token': token})
+    html = client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Скрыть из ленты' not in html
+    assert 'Показать в ленте' not in html
+
+
+def test_footer_has_mutes_link(client):
+    """В футере есть ссылка на /settings/mutes."""
+    login(client, 'ivan', 'ivan123')
+    html = client.get('/').get_data(as_text=True)
+    assert '/settings/mutes' in html
+    assert 'Скрытые' in html
+
+
+def test_is_muted_by_helper(client):
+    """Граничные проверки хелпера. Fixture client гарантирует, что тестовая
+    БД (с миграцией 026) создана — без него db.connect_db() лез бы в реальный
+    vibenet.db, где user_mutes может не быть."""
+    from app import is_muted_by
+    conn = db.connect_db()
+    # Ivan (1) не скрывал Maria (2).
+    assert is_muted_by(conn, 1, 2) is False
+    # Симметрия не нарушена: Maria (2) не скрывала Ivan (1).
+    assert is_muted_by(conn, 2, 1) is False
+    # Self → False.
+    assert is_muted_by(conn, 1, 1) is False
+    # None → False.
+    assert is_muted_by(conn, None, 2) is False
+    assert is_muted_by(conn, 1, None) is False
+    conn.close()
+
+
+def test_migrations_026_idempotent(client):
+    """Повторный migrate.run() не ломает таблицу user_mutes."""
+    migrate.run()
+    conn = db.connect_db()
+    # Таблица существует.
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='user_mutes'"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+
 
 

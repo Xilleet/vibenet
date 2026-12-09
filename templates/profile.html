@@ -79,6 +79,27 @@
                                 {% endif %}
                             </form>
                             {% if current_user.username != user.username %}
+                            {# Mute — прячет посты пользователя из моей ленты,
+                               не разрывая дружбу и не мешая переписке. Mute ≠ Block.
+                               Не показываем, если уже заблокировали — block сильнее
+                               (скрывает всё), mute избыточен и путает UX. #}
+                            {% if not am_blocking %}
+                            <form action="{{ url_for('toggle_mute', username=user.username) }}" method="post" class="block pt-1">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                {% if am_muting %}
+                                <button type="submit"
+                                        class="w-full text-center text-xs text-gray-400 hover:text-[#0077FF] hover:underline py-1 transition">
+                                    Показать в ленте
+                                </button>
+                                {% else %}
+                                <button type="submit"
+                                        onclick="return confirm('Скрыть посты этого пользователя из вашей ленты?');"
+                                        class="w-full text-center text-xs text-gray-400 hover:text-amber-600 hover:underline py-1 transition">
+                                    Скрыть из ленты
+                                </button>
+                                {% endif %}
+                            </form>
+                            {% endif %}
                             <a href="{{ url_for('report', type='profile', id=user.id) }}"
                                class="block text-center text-xs text-gray-400 hover:text-red-600 hover:underline py-1 transition">
                                 Пожаловаться
