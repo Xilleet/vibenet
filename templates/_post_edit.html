@@ -22,17 +22,25 @@
                 Отмена
             </button>
         </div>
-        {# checked берётся из
-           post.comments_enabled — текущее состояние поста. SQLite INTEGER
-           1/0, Jinja тратит его как truthy/falsy. Старые посты (до миграции
-           024) тоже 1 — DEFAULT 1 в миграции. #}
-        <label class="inline-flex items-center gap-1.5 cursor-pointer text-gray-600 text-xs font-medium select-none"
-               title="Снимите, чтобы отключить новые комментарии (существующие останутся видны)">
-            <input type="checkbox" name="comments_enabled" value="on"
-                   {% if post.comments_enabled %}checked{% endif %}
-                   class="w-4 h-4 rounded border-gray-300 text-[#0077FF] focus:ring-[#0077FF] cursor-pointer">
-            <span>Комментарии</span>
-        </label>
+        <div class="flex items-center gap-3 flex-wrap">
+            <select name="post_type" aria-label="Тип публикации"
+                    class="border border-gray-200 bg-gray-50 text-gray-700 text-xs font-medium rounded-lg px-2.5 py-1 focus:outline-none focus:border-[#0077FF] transition cursor-pointer">
+                {% for key, meta in post_types.items() %}
+                <option value="{{ key }}" {% if (post.post_type or 'post') == key %}selected{% endif %}>{{ meta.icon ~ ' ' if meta.icon else '' }}{{ meta.short }}</option>
+                {% endfor %}
+            </select>
+            {# checked берётся из
+               post.comments_enabled — текущее состояние поста. SQLite INTEGER
+               1/0, Jinja тратит его как truthy/falsy. Старые посты (до миграции
+               024) тоже 1 — DEFAULT 1 в миграции. #}
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-gray-600 text-xs font-medium select-none"
+                   title="Снимите, чтобы отключить новые комментарии (существующие останутся видны)">
+                <input type="checkbox" name="comments_enabled" value="on"
+                       {% if post.comments_enabled %}checked{% endif %}
+                       class="w-4 h-4 rounded border-gray-300 text-[#0077FF] focus:ring-[#0077FF] cursor-pointer">
+                <span>Комментарии</span>
+            </label>
+        </div>
     </div>
     {% if post.image_path %}
     <img src="{{ url_for('static', filename=post.image_path) }}"

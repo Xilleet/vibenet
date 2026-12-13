@@ -153,6 +153,41 @@ COMMENTS_MAX_LEN = 2000
 # Пул реакций для постов и сообщений мессенджера.
 REACTION_EMOJIS = ('❤️', '😂', '🔥', '😮', '😢', '👍')
 
+# Типы публикаций. Обычный 'post' отображается без лишнего
+# бейджа, остальные типы получают спокойный цветовой маркер (flair).
+POST_TYPES = {
+    'post': {
+        'short': 'Запись',
+        'icon': '',
+        'badge_class': '',
+    },
+    'question': {
+        'short': 'Вопрос',
+        'icon': '❓',
+        'badge_class': 'bg-sky-50 text-sky-700 border-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
+    },
+    'idea': {
+        'short': 'Идея',
+        'icon': '💡',
+        'badge_class': 'bg-amber-50 text-amber-700 border-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
+    },
+    'recommendation': {
+        'short': 'Рекомендация',
+        'icon': '⭐',
+        'badge_class': 'bg-emerald-50 text-emerald-700 border-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+    },
+    'announcement': {
+        'short': 'Объявление',
+        'icon': '📢',
+        'badge_class': 'bg-rose-50 text-rose-700 border-rose-200/80 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
+    },
+    'show': {
+        'short': 'Show & Tell',
+        'icon': '🚀',
+        'badge_class': 'bg-violet-50 text-violet-700 border-violet-200/80 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-500/30',
+    },
+}
+
 # Аватарки: разрешённые расширения, потолок размера и сторона итогового
 # квадрата. Расширение — только первый рубеж (его подделывают запросом
 # на раз), реальное содержимое проверяет PIL: Image.open не откроет
@@ -444,6 +479,7 @@ def inject_current_user():
         'is_admin': is_admin(user),
         'pending_reports': pending_reports,
         'reaction_emojis': REACTION_EMOJIS,
+        'post_types': POST_TYPES,
     }
 
 
@@ -860,6 +896,9 @@ def feed():
         tab = 'all'
 
     tag = request.args.get('tag', '').strip().lstrip('#').lower()
+    post_type = request.args.get('type', '').strip()
+    if post_type not in POST_TYPES:
+        post_type = ''
 
     block_sql = ''
     block_params = ()
@@ -893,8 +932,14 @@ def feed():
         tag_sql = " AND ci_lower(posts.content) LIKE ? ESCAPE '!' "
         tag_params = (_like_pattern(f'#{tag}'),)
 
-    hide_sql = f'{block_sql} {mute_sql} {tag_sql}'
-    hide_params = (*block_params, *mute_params, *tag_params)
+    type_sql = ''
+    type_params = ()
+    if post_type:
+        type_sql = ' AND posts.post_type = ? '
+        type_params = (post_type,)
+
+    hide_sql = f'{block_sql} {mute_sql} {tag_sql} {type_sql}'
+    hide_params = (*block_params, *mute_params, *tag_params, *type_params)
 
     if tab == 'friends':
         where_sql = f'''
@@ -945,8 +990,8 @@ def feed():
     popular_tags = _extract_recent_tags(conn)
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab,
-        tag=tag, popular_tags=popular_tags, reactions_map=reactions_map,
-        polls_map=polls_map,
+        tag=tag, post_type=post_type, popular_tags=popular_tags,
+        reactions_map=reactions_map, polls_map=polls_map,
     )
 
 def _avatar_classes_for_shape(shape):
@@ -1245,11 +1290,13 @@ def create_post():
         # форму можно только через БД, что эквивалентно admin-действию.
         raw = request.form.get('comments_enabled', '')
         comments_enabled = 1 if raw in ('on', '1', 'true', 'yes') else 0
+        raw_type = request.form.get('post_type', '').strip()
+        post_type = raw_type if raw_type in POST_TYPES else 'post'
         now = datetime.now().isoformat(timespec='seconds')
         cur = conn.execute(
             'INSERT INTO posts (user_id, content, image_path, created_at, '
-            'comments_enabled) VALUES (?, ?, ?, ?, ?)',
-            (user['id'], content, image_path, now, comments_enabled)
+            'comments_enabled, post_type) VALUES (?, ?, ?, ?, ?, ?)',
+            (user['id'], content, image_path, now, comments_enabled, post_type)
         )
         if has_poll:
             multiple = 1 if request.form.get('poll_multiple') in ('on', '1', 'true', 'yes') else 0
@@ -1309,9 +1356,12 @@ def edit_post(post_id):
         # тот же control surface, что и текст. Сводим к 1/0 как в create_post.
         raw = request.form.get('comments_enabled', '')
         comments_enabled = 1 if raw in ('on', '1', 'true', 'yes') else 0
+        raw_type = request.form.get('post_type', '').strip()
+        post_type = raw_type if raw_type in POST_TYPES else (post['post_type'] or 'post')
         conn.execute(
-            'UPDATE posts SET content = ?, comments_enabled = ? WHERE id = ?',
-            (content, comments_enabled, post_id),
+            'UPDATE posts SET content = ?, comments_enabled = ?, post_type = ? '
+            'WHERE id = ?',
+            (content, comments_enabled, post_type, post_id),
         )
         conn.commit()
         post = conn.execute(

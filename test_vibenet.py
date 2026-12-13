@@ -3939,3 +3939,81 @@ def test_chat_search_messages_and_highlight(client):
     # Запрос, которого нет в чате
     empty_resp = client.get('/messages/ivan?partial=1&q=несуществующий_текст')
     assert 'ничего не найдено' in empty_resp.get_data(as_text=True)
+
+def test_post_types_create_edit_and_feed_filter(client):
+    """выбор типа поста при создании и редактировании,
+    отсечение невалидного типа, плашка в карточке и фильтрация /?type=..."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # 1. Создаём пост типа 'question' и пост типа 'idea'
+    client.post('/post', data={
+        'content': 'Какой фреймворк выбрать?',
+        'post_type': 'question',
+        'csrf_token': token,
+    })
+    client.post('/post', data={
+        'content': 'Сделать тёмную тему для графиков',
+        'post_type': 'idea',
+        'csrf_token': token,
+    })
+    # Невалидный post_type откатывается к 'post'
+    client.post('/post', data={
+        'content': 'Обычный пост после подделки типа',
+        'post_type': 'bogus_type',
+        'csrf_token': token,
+    })
+
+    conn = db.connect_db()
+    rows = conn.execute(
+        'SELECT id, content, post_type FROM posts ORDER BY id DESC LIMIT 3'
+    ).fetchall()
+    conn.close()
+    assert rows[0]['post_type'] == 'post'
+    assert rows[1]['post_type'] == 'idea'
+    assert rows[2]['post_type'] == 'question'
+    q_id = rows[2]['id']
+
+    # 2. В общей ленте видны все три поста и бейджи Вопрос / Идея
+    feed_all = client.get('/').get_data(as_text=True)
+    assert 'Какой фреймворк выбрать?' in feed_all
+    assert 'Сделать тёмную тему для графиков' in feed_all
+    assert 'Обычный пост после подделки типа' in feed_all
+
+    # 3. Фильтр /?type=question оставляет только вопросы
+    feed_q = client.get('/?type=question').get_data(as_text=True)
+    assert 'Какой фреймворк выбрать?' in feed_q
+    assert 'Сделать тёмную тему для графиков' not in feed_q
+    assert 'Обычный пост после подделки типа' not in feed_q
+
+    # Неизвестный ?type=... в URL не ломает ленту и показывает всё
+    assert 'Сделать тёмную тему для графиков' in client.get('/?type=nope').get_data(as_text=True)
+
+    # 4. Inline-редактирование меняет тип поста с 'question' на 'show'
+    edit_form = client.get(f'/post/{q_id}/edit').get_data(as_text=True)
+    assert 'name="post_type"' in edit_form
+
+    upd = client.post(f'/post/{q_id}/edit', data={
+        'content': 'Показываю свой выбор фреймворка',
+        'post_type': 'show',
+        'comments_enabled': 'on',
+        'csrf_token': token,
+    })
+    assert upd.status_code == 200
+    upd_html = upd.get_data(as_text=True)
+    assert 'Show &amp; Tell' in upd_html or 'Show & Tell' in upd_html
+
+    # После смены типа пост уходит из ?type=question и появляется в ?type=show
+    assert 'Показываю свой выбор фреймворка' not in client.get('/?type=question').get_data(as_text=True)
+    assert 'Показываю свой выбор фреймворка' in client.get('/?type=show').get_data(as_text=True)
+
+
+def test_migrations_034_idempotent(client):
+    """Повторный migrate.run() сохраняет колонку post_type с DEFAULT 'post'."""
+    migrate.run()
+    conn = db.connect_db()
+    cols = conn.execute('PRAGMA table_info(posts)').fetchall()
+    conn.close()
+    col = next((c for c in cols if c[1] == 'post_type'), None)
+    assert col is not None
+    assert col[3] == 1

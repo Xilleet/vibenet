@@ -137,6 +137,13 @@
                     </button>
                 </div>
             </details>
+            
+            <select name="post_type" aria-label="Тип публикации"
+                    class="border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 text-xs font-medium rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#0077FF] transition cursor-pointer">
+                {% for key, meta in post_types.items() %}
+                <option value="{{ key }}">{{ meta.icon ~ ' ' if meta.icon else '' }}{{ meta.short }}</option>
+                {% endfor %}
+            </select>
 
             {# Чекбокс «Разрешить комментарии». default checked —
                текущее поведение сохраняется. Снятое состояние отправляет
