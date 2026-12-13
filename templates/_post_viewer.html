@@ -9,7 +9,9 @@
    с UndefinedError (главный баг старой версии). #}
 <div id="viewer-root" class="flex flex-col md:flex-row w-full h-[85vh] bg-white dark:bg-[#161b22] rounded-2xl overflow-hidden shadow-2xl">
     <!-- Левая часть: Картинка + навигация по фотоленте автора -->
-    <div class="relative flex-[2] bg-black flex items-center justify-center min-h-[300px] select-none">
+    <div class="relative flex-[2] bg-black flex items-center justify-center min-h-[300px] select-none cursor-pointer"
+         onclick="if(event.target === this) document.getElementById('global-viewer').close()"
+         title="Кликните по пустому фону, чтобы закрыть">
         <img src="{{ url_for('static', filename=post.image_path) }}"
              alt="Фото из поста {{ post.id }}"
              class="max-w-full max-h-full object-contain">

@@ -365,15 +365,6 @@
         if (q) q.focus();
     }
 
-    if (!window._vibenetAttachMenuBound) {
-        window._vibenetAttachMenuBound = true;
-        document.addEventListener('click', (e) => {
-            document.querySelectorAll('details.js-attach-menu[open]').forEach(d => {
-                if (!d.contains(e.target)) d.open = false;
-            });
-        });
-    }
-
     function addPollOption(btn) {
         const box = btn.closest('.js-poll-box');
         const list = box.querySelector('.js-poll-options');

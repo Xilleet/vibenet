@@ -497,6 +497,36 @@
                 if (b) { e.preventDefault(); b.click(); }
             }
         });
+
+        // Универсальное закрытие всплывающих элементов при клике по пустому пространству
+        document.addEventListener('click', function (e) {
+            // 1. Закрытие модальных окон при клике на внешний бэкдроп
+            if (e.target.tagName === 'DIALOG' && e.target.open) {
+                const rect = e.target.getBoundingClientRect();
+                const inside = (
+                    rect.top <= e.clientY && e.clientY <= rect.bottom &&
+                    rect.left <= e.clientX && e.clientX <= rect.right
+                );
+                if (!inside) {
+                    e.target.close();
+                }
+            }
+
+            // 2. Сворачивание выпадающих меню (реакции, папки, меню «Прикрепить»)
+            document.querySelectorAll('details[open]').forEach(function (d) {
+                // Закрываем только выпадающие меню с абсолютным позиционированием,
+                // не затрагивая обычные спойлеры (например «Показать подробную информацию» в профиле)
+                if (d.querySelector('.absolute') && !d.contains(e.target)) {
+                    d.open = false;
+                }
+            });
+
+            // 3. Закрытие быстрого поиска при клике вне поисковой формы
+            const searchResults = document.getElementById('quick-search-results');
+            if (searchResults && searchResults.innerHTML.trim() && !e.target.closest('form[action*="/search"]')) {
+                searchResults.innerHTML = '';
+            }
+        });
     </script>
     {% endif %}
 </body>

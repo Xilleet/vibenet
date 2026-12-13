@@ -3769,3 +3769,78 @@ def test_moderation_team_roles_admin_only(client):
     conn.close()
     assert m_role == 'moderator'
     assert i_role == 'admin'
+
+def test_collections_crud_toggle_and_filter(client):
+    """SAVE-03 / SAVE-04: создание папки, валидация дубликатов, привязка/отвязка
+    постов к коллекции, фильтрация на /saved?collection=..., удаление папки
+    с сохранением поста в общих закладках и защита от чужих папок."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # 1. Создание коллекции «Мемы»
+    resp = client.post('/collections', data={
+        'title': 'Мемы', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Мемы' in resp.get_data(as_text=True)
+
+    conn = db.connect_db()
+    col_memes = conn.execute(
+        "SELECT id FROM collections WHERE user_id = 1 AND title = 'Мемы'"
+    ).fetchone()['id']
+    conn.close()
+
+    # Повторное создание с тем же названием -> ошибка
+    token = csrf(client)
+    dup = client.post('/collections', data={
+        'title': 'мемы', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'уже существует' in dup.get_data(as_text=True)
+
+    # 2. Мария пытается привязать свой пост к папке Ивана -> 403
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post(
+        f'/post/3/collection/{col_memes}/toggle', data={'csrf_token': token}
+    ).status_code == 403
+
+    # 3. Иван открывает меню коллекций для поста 3 (Марии)
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    menu_html = client.get('/post/3/collections').get_data(as_text=True)
+    assert 'Мемы' in menu_html
+
+    # Иван добавляет пост 3 в «Мемы» через toggle
+    t1 = client.post(
+        f'/post/3/collection/{col_memes}/toggle', data={'csrf_token': token}
+    ).get_data(as_text=True)
+    assert '✓' in t1
+
+    # Пост 3 виден и в общих закладках (/saved), и в фильтре папки (/saved?collection=...)
+    all_html = client.get('/saved').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in all_html
+
+    col_html = client.get(f'/saved?collection={col_memes}').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in col_html
+    assert '1 запись в этой папке' in col_html
+
+    # 4. Создаём вторую пустую папку «Код»
+    token = csrf(client)
+    client.post('/collections', data={
+        'title': 'Код', 'csrf_token': token,
+    })
+    conn = db.connect_db()
+    col_code = conn.execute(
+        "SELECT id FROM collections WHERE user_id = 1 AND title = 'Код'"
+    ).fetchone()['id']
+    conn.close()
+
+    empty_html = client.get(f'/saved?collection={col_code}').get_data(as_text=True)
+    assert 'В этой папке пока нет записей' in empty_html
+
+    # 5. Удаляем папку «Мемы» — папка исчезает, но пост 3 остаётся в общих закладках
+    token = csrf(client)
+    client.post(f'/collections/{col_memes}/delete', data={'csrf_token': token})
+    after_del = client.get('/saved').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' in after_del
+    assert 'Мемы' not in after_del

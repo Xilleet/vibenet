@@ -1,0 +1,35 @@
+<div class="space-y-1.5">
+    <div class="flex items-center justify-between pb-1 border-b border-gray-100 dark:border-gray-800 text-[11px] font-semibold text-gray-700 dark:text-gray-300">
+        <span>Папки закладок</span>
+        <button type="button"
+                onclick="this.closest('details').open = false"
+                class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 leading-none">&times;</button>
+    </div>
+
+    {% if collections %}
+    <div class="space-y-1 max-h-44 overflow-y-auto pt-0.5">
+        {% for c in collections %}
+        {% set in_col = c.id in post_col_ids %}
+        <button type="button"
+                hx-post="{{ url_for('toggle_post_collection', post_id=post_id, collection_id=c.id, from_saved=1 if on_saved_page else None) }}"
+                hx-target="#col-menu-{{ post_id }}"
+                hx-swap="innerHTML"
+                hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                class="w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left text-xs transition
+                       {% if in_col %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800{% endif %}">
+            <span class="truncate pr-2">📁 {{ c.title }}</span>
+            <span class="shrink-0 text-[11px]">{% if in_col %}✓{% else %}+{% endif %}</span>
+        </button>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p class="py-2 text-[11px] text-gray-400 text-center">У вас пока нет папок.</p>
+    {% endif %}
+
+    <div class="pt-1.5 border-t border-gray-100 dark:border-gray-800 text-center">
+        <a href="{{ url_for('saved_posts_list') }}"
+           class="text-[11px] text-[#0077FF] hover:underline">
+            Управление папками &rarr;
+        </a>
+    </div>
+</div>

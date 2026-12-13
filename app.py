@@ -1282,6 +1282,7 @@ def delete_post(post_id):
     )
     conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
+    conn.execute('DELETE FROM collection_posts WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
     conn.execute('UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',(post_id,))
     _delete_post_poll(conn, post_id)
@@ -1673,6 +1674,12 @@ def toggle_save(post_id):
     ).fetchone()
 
     if already_saved:
+        conn.execute('''
+            DELETE FROM collection_posts
+            WHERE post_id = ? AND collection_id IN (
+                SELECT id FROM collections WHERE user_id = ?
+            )
+        ''', (post_id, user['id']))
         conn.execute(
             'DELETE FROM saved_posts WHERE post_id = ? AND user_id = ?',
             (post_id, user['id'])
@@ -1707,15 +1714,36 @@ def toggle_save(post_id):
 
 @app.route('/saved')
 def saved_posts_list():
-    """Страница сохранённых публикаций пользователя (постранично)."""
+    """Страница сохранённых публикаций с фильтрацией по коллекциям (папкам)."""
     user = current_user()
     if not user:
         return redirect(url_for('login'))
 
+    conn = get_db()
+    current_col_id = request.args.get('collection', type=int)
+
+    # Список коллекций пользователя со счётчиками постов в каждой
+    collections = conn.execute('''
+        SELECT c.*,
+               (SELECT COUNT(*) FROM collection_posts cp
+                JOIN posts p ON p.id = cp.post_id
+                WHERE cp.collection_id = c.id AND p.is_hidden = 0) AS posts_count
+        FROM collections c
+        WHERE c.user_id = ?
+        ORDER BY c.id ASC
+    ''', (user['id'],)).fetchall()
+
+    active_collection = None
+    if current_col_id:
+        active_collection = next(
+            (c for c in collections if c['id'] == current_col_id), None
+        )
+        if not active_collection:
+            current_col_id = None
+
     page = request.args.get('page', 1, type=int) or 1
     page = max(page, 1)
 
-    conn = get_db()
     block_clause = '''
         AND posts.user_id NOT IN (
             SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
@@ -1723,40 +1751,251 @@ def saved_posts_list():
             SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
         )
     '''
-    total = conn.execute(f'''
+
+    if current_col_id:
+        count_sql = f'''
+            SELECT COUNT(*) FROM collection_posts cp
+            JOIN posts ON posts.id = cp.post_id
+            WHERE cp.collection_id = ? AND posts.is_hidden = 0 {block_clause}
+        '''
+        total = conn.execute(
+            count_sql, (current_col_id, user['id'], user['id'])
+        ).fetchone()[0]
+
+        total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
+        page = min(page, total_pages)
+        offset = (page - 1) * POSTS_PER_PAGE
+
+        posts_sql = f'''
+            SELECT posts.*, users.username, users.full_name, users.avatar_path,
+                   (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+                   (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+                   EXISTS (
+                       SELECT 1 FROM likes
+                       WHERE likes.post_id = posts.id AND likes.user_id = ?
+                   ) AS liked,
+                   1 AS saved
+            FROM collection_posts cp
+            JOIN posts ON posts.id = cp.post_id
+            JOIN users ON posts.user_id = users.id
+            WHERE cp.collection_id = ? AND posts.is_hidden = 0 {block_clause}
+            ORDER BY cp.id DESC
+            LIMIT ? OFFSET ?
+        '''
+        params = (
+            user['id'], current_col_id, user['id'], user['id'],
+            POSTS_PER_PAGE, offset,
+        )
+    else:
+        count_sql = f'''
+            SELECT COUNT(*) FROM saved_posts
+            JOIN posts ON saved_posts.post_id = posts.id
+            WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
+        '''
+        total = conn.execute(count_sql, (user['id'], user['id'], user['id'])).fetchone()[0]
+
+        total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
+        page = min(page, total_pages)
+        offset = (page - 1) * POSTS_PER_PAGE
+
+        posts_sql = f'''
+            SELECT posts.*, users.username, users.full_name, users.avatar_path,
+                   (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
+                   (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
+                   EXISTS (
+                       SELECT 1 FROM likes
+                       WHERE likes.post_id = posts.id AND likes.user_id = ?
+                   ) AS liked,
+                   1 AS saved
+            FROM saved_posts
+            JOIN posts ON saved_posts.post_id = posts.id
+            JOIN users ON posts.user_id = users.id
+            WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
+            ORDER BY saved_posts.id DESC
+            LIMIT ? OFFSET ?
+        '''
+        params = (
+            user['id'], user['id'], user['id'], user['id'],
+            POSTS_PER_PAGE, offset,
+        )
+
+    posts = conn.execute(posts_sql, params).fetchall()
+
+    # Общий счётчик всех закладок (для плашки «Все»)
+    all_saved_total = conn.execute(f'''
         SELECT COUNT(*) FROM saved_posts
         JOIN posts ON saved_posts.post_id = posts.id
         WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
     ''', (user['id'], user['id'], user['id'])).fetchone()[0]
-    total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
-    page = min(page, total_pages)
-    offset = (page - 1) * POSTS_PER_PAGE
-
-    posts = conn.execute(f'''
-        SELECT posts.*, users.username, users.full_name, users.avatar_path,
-               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
-               (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
-               EXISTS (
-                   SELECT 1 FROM likes
-                   WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked,
-               1 AS saved
-        FROM saved_posts
-        JOIN posts ON saved_posts.post_id = posts.id
-        JOIN users ON posts.user_id = users.id
-        WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
-        ORDER BY saved_posts.id DESC
-        LIMIT ? OFFSET ?
-    ''', (user['id'], user['id'], user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
 
     reactions_map = _fetch_reactions_map(
         conn, 'post', [p['id'] for p in posts], user['id']
     )
     polls_map = _fetch_polls_map(conn, [p['id'] for p in posts], user['id'])
+
     return render_template(
-        'saved.html', posts=posts, page=page, total_pages=total_pages,
-        total=total, on_saved_page=True, reactions_map=reactions_map,
+        'saved.html',
+        posts=posts,
+        page=page,
+        total_pages=total_pages,
+        total=total,
+        all_saved_total=all_saved_total,
+        on_saved_page=True,
+        reactions_map=reactions_map,
         polls_map=polls_map,
+        collections=collections,
+        active_collection=active_collection,
+    )
+
+
+@app.route('/collections', methods=['POST'])
+def collection_create():
+    """Создаёт новую коллекцию закладок пользователя (PRG на /saved)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    title = request.form.get('title', '').strip()[:60]
+    if not title:
+        flash('Название папки не может быть пустым')
+        return redirect(url_for('saved_posts_list'))
+
+    conn = get_db()
+    existing = conn.execute(
+        'SELECT id FROM collections WHERE user_id = ? AND ci_lower(title) = ?',
+        (user['id'], title.lower()),
+    ).fetchone()
+    if existing:
+        flash('Папка с таким названием уже существует')
+        return redirect(url_for('saved_posts_list'))
+
+    now = datetime.now().isoformat(timespec='seconds')
+    conn.execute(
+        'INSERT INTO collections (user_id, title, created_at) VALUES (?, ?, ?)',
+        (user['id'], title, now),
+    )
+    conn.commit()
+    new_col = conn.execute(
+        'SELECT id FROM collections WHERE user_id = ? AND title = ?',
+        (user['id'], title),
+    ).fetchone()
+    return redirect(url_for('saved_posts_list', collection=new_col['id']))
+
+
+@app.route('/collections/<int:collection_id>/delete', methods=['POST'])
+def collection_delete(collection_id):
+    """Удаляет коллекцию. Посты остаются в общих закладках."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    col = conn.execute(
+        'SELECT id, user_id FROM collections WHERE id = ?', (collection_id,)
+    ).fetchone()
+    if not col:
+        abort(404)
+    if col['user_id'] != user['id']:
+        abort(403)
+
+    conn.execute(
+        'DELETE FROM collection_posts WHERE collection_id = ?', (collection_id,)
+    )
+    conn.execute('DELETE FROM collections WHERE id = ?', (collection_id,))
+    conn.commit()
+    return redirect(url_for('saved_posts_list'))
+
+
+@app.route('/post/<int:post_id>/collections')
+def post_collections_menu(post_id):
+    """Фрагмент меню коллекций для поста (ленивая загрузка при клике на 📁)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    collections = conn.execute(
+        'SELECT id, title FROM collections WHERE user_id = ? ORDER BY id ASC',
+        (user['id'],),
+    ).fetchall()
+    post_col_ids = {
+        r['collection_id'] for r in conn.execute(
+            'SELECT collection_id FROM collection_posts WHERE post_id = ?',
+            (post_id,),
+        ).fetchall()
+    }
+    return render_template(
+        '_post_collections_menu.html',
+        post_id=post_id,
+        collections=collections,
+        post_col_ids=post_col_ids,
+        on_saved_page=(request.args.get('from_saved') == '1'),
+    )
+
+
+@app.route('/post/<int:post_id>/collection/<int:collection_id>/toggle', methods=['POST'])
+def toggle_post_collection(post_id, collection_id):
+    """Добавляет или убирает пост из конкретной коллекции (HTMX -> меню папок)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    post = conn.execute(
+        'SELECT id, user_id, is_hidden FROM posts WHERE id = ?', (post_id,)
+    ).fetchone()
+    if not post or post['is_hidden']:
+        abort(404)
+    if is_blocked(conn, user['id'], post['user_id']):
+        abort(403)
+
+    col = conn.execute(
+        'SELECT id, user_id FROM collections WHERE id = ?', (collection_id,)
+    ).fetchone()
+    if not col:
+        abort(404)
+    if col['user_id'] != user['id']:
+        abort(403)
+
+    existing = conn.execute(
+        'SELECT id FROM collection_posts WHERE collection_id = ? AND post_id = ?',
+        (collection_id, post_id),
+    ).fetchone()
+
+    now = datetime.now().isoformat(timespec='seconds')
+    if existing:
+        conn.execute(
+            'DELETE FROM collection_posts WHERE id = ?', (existing['id'],)
+        )
+    else:
+        conn.execute(
+            'INSERT OR IGNORE INTO saved_posts (user_id, post_id, created_at) '
+            'VALUES (?, ?, ?)',
+            (user['id'], post_id, now),
+        )
+        conn.execute(
+            'INSERT INTO collection_posts (collection_id, post_id, created_at) '
+            'VALUES (?, ?, ?)',
+            (collection_id, post_id, now),
+        )
+    conn.commit()
+
+    collections = conn.execute(
+        'SELECT id, title FROM collections WHERE user_id = ? ORDER BY id ASC',
+        (user['id'],),
+    ).fetchall()
+    post_col_ids = {
+        r['collection_id'] for r in conn.execute(
+            'SELECT collection_id FROM collection_posts WHERE post_id = ?',
+            (post_id,),
+        ).fetchall()
+    }
+    return render_template(
+        '_post_collections_menu.html',
+        post_id=post_id,
+        collections=collections,
+        post_col_ids=post_col_ids,
+        on_saved_page=(request.args.get('from_saved') == '1'),
     )
 
 # ---------------------------------------------------------------------------
@@ -2338,6 +2577,7 @@ def delete_photo(post_id):
         )
         conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
         conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
+        conn.execute('DELETE FROM collection_posts WHERE post_id = ?', (post_id,))
         conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
         conn.execute(
             'UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',
