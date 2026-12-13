@@ -3415,3 +3415,200 @@ def test_message_reactions_permissions_and_sig_polling(client):
     ).fetchone()[0]
     conn.close()
     assert left == 0
+
+def test_message_edit_permissions_validation_and_sig_polling(client):
+    """MSG-07: редактировать сообщение может только отправитель;
+    пустой текст отклоняется, а правка обновляет thread_sig для собеседника."""
+    import re
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={
+        'content': 'Исходный текст', 'csrf_token': token,
+    })
+
+    conn = db.connect_db()
+    msg_id = conn.execute(
+        'SELECT id FROM messages ORDER BY id DESC LIMIT 1'
+    ).fetchone()['id']
+    conn.close()
+
+    # Иван (получатель) и Алексей (третий) не могут редактировать чужое сообщение -> 403
+    login(client, 'ivan', 'ivan123')
+    ivan_html = client.get('/messages/maria').get_data(as_text=True)
+    sig_before = re.search(r'sig=([0-9-]+)', ivan_html).group(1)
+    assert client.get(f'/messages/maria?partial=1&sig={sig_before}').status_code == 204
+    token = csrf(client)
+    assert client.post(f'/messages/edit/{msg_id}', data={
+        'content': 'взлом', 'csrf_token': token,
+    }).status_code == 403
+
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.post(f'/messages/edit/{msg_id}', data={
+        'content': 'взлом', 'csrf_token': token,
+    }).status_code == 403
+
+    # Мария открывает форму редактирования
+    login(client, 'maria', 'maria123')
+    form_html = client.get(f'/messages/edit/{msg_id}').get_data(as_text=True)
+    assert 'Исходный текст' in form_html
+
+    # Пустое сообщение не сохраняется
+    token = csrf(client)
+    bad = client.post(f'/messages/edit/{msg_id}', data={
+        'content': '   ', 'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    assert bad.status_code == 200
+    assert 'Сообщение не может быть пустым' in bad.get_data(as_text=True)
+    assert bad.headers.get('HX-Retarget') == f'#msg-body-{msg_id}'
+
+    # Валидное редактирование сохраняет текст и edited_at
+    resp = client.post(f'/messages/edit/{msg_id}', data={
+        'content': 'Отредактированный текст', 'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    ok_html = resp.get_data(as_text=True)
+    assert 'Отредактированный текст' in ok_html
+    assert '(изм.)' in ok_html
+
+    # Поллинг Ивана со старым sig получает 200 и новый текст, затем 204
+    login(client, 'ivan', 'ivan123')
+    poll = client.get(f'/messages/maria?partial=1&sig={sig_before}')
+    assert poll.status_code == 200
+    poll_html = poll.get_data(as_text=True)
+    assert 'Отредактированный текст' in poll_html
+    assert '(изм.)' in poll_html
+
+    sig_after = re.search(r'sig=([0-9-]+)', poll_html).group(1)
+    assert sig_after != sig_before
+    assert client.get(f'/messages/maria?partial=1&sig={sig_after}').status_code == 204
+
+def test_poll_create_vote_unvote_close_and_delete_cascade(client):
+    """POST-04: создание опроса, валидация, голосование, переголосование,
+    закрытие автором, блокировка и каскадное удаление поста с опросом."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # Меньше 2 вариантов -> флеш-ошибка, опрос не создаётся
+    bad = client.post('/post', data={
+        'content': '',
+        'poll_question': 'Пустой опрос?',
+        'poll_option': ['Один'],
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'минимум 2 варианта' in bad.get_data(as_text=True)
+
+    # Создаём пост-опрос (без текста и картинки)
+    resp = client.post('/post', data={
+        'content': '',
+        'poll_question': 'Любимый цвет?',
+        'poll_option': ['Синий', 'Фиолетовый', 'Зелёный'],
+        'csrf_token': token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Любимый цвет?' in resp.get_data(as_text=True)
+
+    conn = db.connect_db()
+    poll = conn.execute(
+        "SELECT id, post_id FROM polls WHERE question = 'Любимый цвет?'"
+    ).fetchone()
+    opts = conn.execute(
+        'SELECT id, label FROM poll_options WHERE poll_id = ? ORDER BY sort_order',
+        (poll['id'],),
+    ).fetchall()
+    conn.close()
+    pid = poll['post_id']
+    opt_blue, opt_purple = opts[0]['id'], opts[1]['id']
+
+    # Мария голосует за Фиолетовый -> 100%, 1 голос
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    v1 = client.post(f"/poll/{poll['id']}/vote", data={
+        'option_id': str(opt_purple), 'csrf_token': token,
+    }).get_data(as_text=True)
+    assert '100%' in v1
+    assert '1 голос' in v1
+    assert 'Переголосовать' in v1
+
+    # Алексей голосует за Синий -> по 50%, 2 голоса
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    v2 = client.post(f"/poll/{poll['id']}/vote", data={
+        'option_id': str(opt_blue), 'csrf_token': token,
+    }).get_data(as_text=True)
+    assert '50%' in v2
+    assert '2 голоса' in v2
+
+    # Мария сбрасывает голос -> 1 голос
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    uv = client.post(f"/poll/{poll['id']}/unvote", data={'csrf_token': token}).get_data(as_text=True)
+    assert '1 голос' in uv
+
+    # Мария не может закрыть чужой опрос -> 403
+    assert client.post(f"/poll/{poll['id']}/close", data={'csrf_token': token}).status_code == 403
+
+    # Иван закрывает опрос; после закрытия голосовать нельзя
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    closed_html = client.post(f"/poll/{poll['id']}/close", data={'csrf_token': token}).get_data(as_text=True)
+    assert 'Завершён' in closed_html
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    late = client.post(f"/poll/{poll['id']}/vote", data={
+        'option_id': str(opt_purple), 'csrf_token': token,
+    }).get_data(as_text=True)
+    assert 'Опрос уже завершён' in late
+
+    # Иван блокирует Марию -> голосование даёт 403
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token})
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post(f"/poll/{poll['id']}/vote", data={
+        'option_id': str(opt_purple), 'csrf_token': token,
+    }).status_code == 403
+
+    # Удаление поста с опросом чисто сносит опрос и голоса (без IntegrityError)
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    assert client.post(f'/post/{pid}/delete', data={'csrf_token': token}).status_code in (200, 302)
+    assert client.get(f'/post/{pid}').status_code == 404
+
+
+def test_poll_multiple_choice_votes(client):
+    """POST-04: опрос с множественным выбором позволяет выбрать несколько вариантов."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/post', data={
+        'content': 'Какие языки знаете?',
+        'poll_question': 'Языки',
+        'poll_option': ['Python', 'JS', 'Go'],
+        'poll_multiple': 'on',
+        'csrf_token': token,
+    })
+
+    conn = db.connect_db()
+    poll_id = conn.execute('SELECT id FROM polls ORDER BY id DESC LIMIT 1').fetchone()['id']
+    opt_ids = [
+        r['id'] for r in conn.execute(
+            'SELECT id FROM poll_options WHERE poll_id = ? ORDER BY sort_order',
+            (poll_id,),
+        ).fetchall()
+    ]
+    conn.close()
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/poll/{poll_id}/vote', data={
+        'option_id': [str(opt_ids[0]), str(opt_ids[1])],
+        'csrf_token': token,
+    })
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 200
+    assert '1 голос' in html
+    assert html.count('100%') == 2

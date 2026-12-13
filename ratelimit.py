@@ -64,6 +64,9 @@ ENDPOINT_GROUPS = {
     'post_comments': 'write',
     'toggle_like': 'write',
     'react_toggle': 'write',
+    'poll_vote': 'write',
+    'poll_unvote': 'write',
+    'poll_close': 'write',
     'upload_avatar': 'write',
     'upload_cover': 'write',
     'friend_toggle': 'write',
@@ -76,6 +79,7 @@ ENDPOINT_GROUPS = {
     'upload_photo': 'write',
     'toggle_mute': 'write',
     'chat': 'messages',
+    'edit_message': 'messages',
     'report': 'write',
 }
 

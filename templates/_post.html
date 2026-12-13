@@ -50,6 +50,13 @@
         {% include '_post_body.html' %}
     </div>
 
+    {% set post_poll = (polls_map or {}).get(post.id) %}
+    {% if post_poll %}
+    {% with poll=post_poll, post_owner_id=post.user_id %}
+    {% include '_post_poll.html' %}
+    {% endwith %}
+    {% endif %}
+
     <footer class="mt-3 pt-3 border-t border-gray-100">
         <div class="flex flex-wrap items-center gap-2">
          {% with target_type='post', target_id=post.id, rx=(reactions_map or {}).get(post.id, {'total': 0, 'user_emoji': None, 'counts': []}), compact=false %}

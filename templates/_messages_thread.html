@@ -10,7 +10,7 @@
     {% set mine = (m.sender_id == current_user['id']) %}
     <div class="group max-w-[78%] {% if mine %}ml-auto{% else %}mr-auto{% endif %}">
         <div class="rounded-2xl px-3.5 py-2 text-sm
-                    {% if mine %}md:min-w-[168px] bg-[#0077FF] text-white rounded-br-sm{% else %}md:min-w-[116px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
+                    {% if mine %}md:min-w-[168px] bg-[#0077FF] dark:bg-[#245799] text-white rounded-br-sm{% else %}md:min-w-[116px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
             {% if m.reply_to_id and m.reply_content is not none %}
             <div class="mb-1.5 pl-2 border-l-2 text-xs rounded-r py-0.5 pr-1.5
                         {% if mine %}border-white/70 bg-white/15 text-white/95{% else %}border-[#0077FF] bg-black/5 dark:bg-white/10 text-gray-700{% endif %}">
@@ -19,10 +19,15 @@
             </div>
             {% endif %}
 
-            <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
+            <div id="msg-body-{{ m.id }}">
+                <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
+            </div>
 
             <div class="text-[10px] mt-1 flex items-center {% if mine %}justify-end text-white/75{% else %}justify-start text-gray-400{% endif %}">
                 <span title="{{ m.created_at }}">{{ m.created_at[11:16] }}</span>
+                {% if m.edited_at %}
+                <span class="ml-1 opacity-75" title="Изменено {{ m.edited_at | short_dt }}">(изм.)</span>
+                {% endif %}
                 {% if mine %}
                     {% if m.is_read %}
                     <span class="ml-1 inline-flex items-center text-white" title="Прочитано" aria-label="Прочитано">
@@ -60,6 +65,13 @@
                             Ответить
                         </button>
                         {% if mine %}
+                        <button type="button"
+                                hx-get="{{ url_for('edit_message', msg_id=m.id) }}"
+                                hx-target="#msg-body-{{ m.id }}"
+                                hx-swap="innerHTML"
+                                class="hover:underline">
+                            Изменить
+                        </button>
                         <button type="button"
                                 hx-post="{{ url_for('delete_message', msg_id=m.id) }}"
                                 hx-target="#chat-thread"

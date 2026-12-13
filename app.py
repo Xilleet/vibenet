@@ -868,9 +868,10 @@ def feed():
     reactions_map = _fetch_reactions_map(
         conn, 'post', [p['id'] for p in posts], viewer_id
     )
+    polls_map = _fetch_polls_map(conn, [p['id'] for p in posts], viewer_id)
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab,
-        reactions_map=reactions_map,
+        reactions_map=reactions_map, polls_map=polls_map,
     )
 
 def _avatar_classes_for_shape(shape):
@@ -923,6 +924,206 @@ def _save_post_image(file):
     img.save(os.path.join(dir_path, name), 'JPEG', quality=85)
     return f'uploads/posts/{name}', None
 
+def _fetch_polls_map(conn, post_ids, viewer_id):
+    """Забирает опросы и статистику голосов для списка постов без N+1."""
+    ids = list(dict.fromkeys(post_ids))
+    if not ids:
+        return {}
+
+    placeholders = ','.join('?' * len(ids))
+    polls = conn.execute(
+        f'SELECT * FROM polls WHERE post_id IN ({placeholders})', ids
+    ).fetchall()
+    if not polls:
+        return {}
+
+    poll_ids = [p['id'] for p in polls]
+    p_placeholders = ','.join('?' * len(poll_ids))
+    options = conn.execute(
+        f'SELECT * FROM poll_options WHERE poll_id IN ({p_placeholders}) '
+        f'ORDER BY sort_order ASC, id ASC',
+        poll_ids,
+    ).fetchall()
+    votes = conn.execute(
+        f'SELECT poll_id, option_id, user_id FROM poll_votes '
+        f'WHERE poll_id IN ({p_placeholders})',
+        poll_ids,
+    ).fetchall()
+
+    options_by_poll = {pid: [] for pid in poll_ids}
+    for opt in options:
+        options_by_poll[opt['poll_id']].append(opt)
+
+    counts_by_option = {}
+    voters_by_poll = {pid: set() for pid in poll_ids}
+    viewer_votes_by_poll = {pid: set() for pid in poll_ids}
+    for v in votes:
+        pid = v['poll_id']
+        oid = v['option_id']
+        counts_by_option[oid] = counts_by_option.get(oid, 0) + 1
+        voters_by_poll[pid].add(v['user_id'])
+        if viewer_id and v['user_id'] == viewer_id:
+            viewer_votes_by_poll[pid].add(oid)
+
+    result = {}
+    for p in polls:
+        pid = p['id']
+        opts = options_by_poll.get(pid, [])
+        total_voters = len(voters_by_poll[pid])
+        total_votes = sum(counts_by_option.get(o['id'], 0) for o in opts)
+        denom = total_voters if p['multiple'] else total_votes
+        user_voted = viewer_votes_by_poll[pid]
+        formatted_opts = []
+        for o in opts:
+            cnt = counts_by_option.get(o['id'], 0)
+            pct = round((cnt / denom) * 100) if denom > 0 else 0
+            formatted_opts.append({
+                'id': o['id'],
+                'label': o['label'],
+                'count': cnt,
+                'percent': pct,
+                'selected': o['id'] in user_voted,
+            })
+        result[p['post_id']] = {
+            'id': pid,
+            'post_id': p['post_id'],
+            'question': p['question'],
+            'multiple': bool(p['multiple']),
+            'is_closed': bool(p['is_closed']),
+            'total_voters': total_voters,
+            'has_voted': bool(user_voted),
+            'show_results': bool(user_voted) or bool(p['is_closed']),
+            'options': formatted_opts,
+        }
+    return result
+
+
+def _delete_post_poll(conn, post_id):
+    """Удаляет опрос поста вместе с вариантами и голосами (FK без CASCADE)."""
+    poll = conn.execute(
+        'SELECT id FROM polls WHERE post_id = ?', (post_id,)
+    ).fetchone()
+    if poll:
+        conn.execute('DELETE FROM poll_votes WHERE poll_id = ?', (poll['id'],))
+        conn.execute('DELETE FROM poll_options WHERE poll_id = ?', (poll['id'],))
+        conn.execute('DELETE FROM polls WHERE id = ?', (poll['id'],))
+
+def _render_poll_widget(conn, poll, viewer_id, error=None):
+    """Рендерит обновлённый HTMX-виджет опроса."""
+    polls_map = _fetch_polls_map(conn, [poll['post_id']], viewer_id)
+    return render_template(
+        '_post_poll.html',
+        poll=polls_map.get(poll['post_id']),
+        post_owner_id=poll['post_user_id'],
+        error=error,
+    )
+
+
+@app.route('/poll/<int:poll_id>/vote', methods=['POST'])
+def poll_vote(poll_id):
+    """Голосование в опросе (одиночное или множественное, HTMX)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    poll = conn.execute(
+        'SELECT polls.*, posts.user_id AS post_user_id '
+        'FROM polls JOIN posts ON posts.id = polls.post_id '
+        'WHERE polls.id = ?',
+        (poll_id,),
+    ).fetchone()
+    if not poll:
+        abort(404)
+    if is_blocked(conn, user['id'], poll['post_user_id']):
+        abort(403)
+    if poll['is_closed']:
+        return _render_poll_widget(conn, poll, user['id'], error='Опрос уже завершён')
+
+    chosen = request.form.getlist('option_id', type=int)
+    if not chosen:
+        return _render_poll_widget(conn, poll, user['id'], error='Выберите вариант')
+
+    valid_ids = {
+        r['id'] for r in conn.execute(
+            'SELECT id FROM poll_options WHERE poll_id = ?', (poll_id,)
+        ).fetchall()
+    }
+    if not set(chosen).issubset(valid_ids):
+        abort(400)
+
+    if not poll['multiple']:
+        chosen = [chosen[0]]
+
+    now = datetime.now().isoformat(timespec='seconds')
+    conn.execute(
+        'DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?',
+        (poll_id, user['id']),
+    )
+    for oid in dict.fromkeys(chosen):
+        conn.execute(
+            'INSERT INTO poll_votes (poll_id, option_id, user_id, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            (poll_id, oid, user['id'], now),
+        )
+    conn.commit()
+    return _render_poll_widget(conn, poll, user['id'])
+
+
+@app.route('/poll/<int:poll_id>/unvote', methods=['POST'])
+def poll_unvote(poll_id):
+    """Сбросить свой голос, чтобы переголосовать (если опрос не закрыт)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    poll = conn.execute(
+        'SELECT polls.*, posts.user_id AS post_user_id '
+        'FROM polls JOIN posts ON posts.id = polls.post_id '
+        'WHERE polls.id = ?',
+        (poll_id,),
+    ).fetchone()
+    if not poll:
+        abort(404)
+    if is_blocked(conn, user['id'], poll['post_user_id']):
+        abort(403)
+    if poll['is_closed']:
+        return _render_poll_widget(conn, poll, user['id'], error='Опрос уже завершён')
+
+    conn.execute(
+        'DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?',
+        (poll_id, user['id']),
+    )
+    conn.commit()
+    return _render_poll_widget(conn, poll, user['id'])
+
+
+@app.route('/poll/<int:poll_id>/close', methods=['POST'])
+def poll_close(poll_id):
+    """Завершить или возобновить опрос (только автор поста)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    poll = conn.execute(
+        'SELECT polls.*, posts.user_id AS post_user_id '
+        'FROM polls JOIN posts ON posts.id = polls.post_id '
+        'WHERE polls.id = ?',
+        (poll_id,),
+    ).fetchone()
+    if not poll:
+        abort(404)
+    if poll['post_user_id'] != user['id']:
+        abort(403)
+
+    new_closed = 0 if poll['is_closed'] else 1
+    conn.execute(
+        'UPDATE polls SET is_closed = ? WHERE id = ?', (new_closed, poll_id)
+    )
+    conn.commit()
+    return _render_poll_widget(conn, poll, user['id'])
 
 @app.route('/post', methods=['POST'])
 def create_post():
@@ -948,21 +1149,46 @@ def create_post():
             flash(error)
             return redirect(back_url)
 
-    if content or image_path:
+    poll_question = request.form.get('poll_question', '').strip()[:200]
+    poll_options = [
+        o.strip()[:120] for o in request.form.getlist('poll_option') if o.strip()
+    ][:6]
+    if poll_question and len(poll_options) < 2:
+        flash('Для опроса нужен вопрос и минимум 2 варианта ответа')
+        return redirect(back_url)
+    if not poll_question and poll_options:
+        flash('Укажите вопрос опроса')
+        return redirect(back_url)
+
+    has_poll = bool(poll_question and len(poll_options) >= 2)
+    if content or image_path or has_poll:
         conn = get_db()
         # Чекбокс «Разрешить комментарии». HTML-форма отправляет
         # 'on' когда чекбокс отмечен, и ничего когда снят. Сервер сводит к
         # 1/0: всё, что не пришло явно или не равно 'on'/'1'/'true' → 0.
-        # Это единственный источник правды — отключить комментарии минуя
+        # Отключить комментарии минуя
         # форму можно только через БД, что эквивалентно admin-действию.
         raw = request.form.get('comments_enabled', '')
         comments_enabled = 1 if raw in ('on', '1', 'true', 'yes') else 0
-        conn.execute(
+        now = datetime.now().isoformat(timespec='seconds')
+        cur = conn.execute(
             'INSERT INTO posts (user_id, content, image_path, created_at, '
             'comments_enabled) VALUES (?, ?, ?, ?, ?)',
-            (user['id'], content, image_path,
-             datetime.now().isoformat(timespec='seconds'), comments_enabled)
+            (user['id'], content, image_path, now, comments_enabled)
         )
+        if has_poll:
+            multiple = 1 if request.form.get('poll_multiple') in ('on', '1', 'true', 'yes') else 0
+            p_cur = conn.execute(
+                'INSERT INTO polls (post_id, question, multiple, is_closed, created_at) '
+                'VALUES (?, ?, ?, 0, ?)',
+                (cur.lastrowid, poll_question, multiple, now),
+            )
+            for idx, label in enumerate(poll_options):
+                conn.execute(
+                    'INSERT INTO poll_options (poll_id, label, sort_order) '
+                    'VALUES (?, ?, ?)',
+                    (p_cur.lastrowid, label, idx),
+                )
         conn.commit()
     return redirect(back_url)
 
@@ -996,7 +1222,10 @@ def edit_post(post_id):
 
     if request.method == 'POST':
         content = request.form.get('content', '').strip()
-        if not content and not post['image_path']:
+        has_poll = conn.execute(
+            'SELECT 1 FROM polls WHERE post_id = ?', (post_id,)
+        ).fetchone() is not None
+        if not content and not post['image_path'] and not has_poll:
             return render_template(
                 '_post_edit.html', post=post, content=content,
                 error='Пост без картинки не может быть пустым',
@@ -1045,6 +1274,7 @@ def delete_post(post_id):
     conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
     conn.execute('UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',(post_id,))
+    _delete_post_poll(conn, post_id)
     conn.execute('DELETE FROM posts WHERE id = ?', (post_id,))
     conn.commit()
 
@@ -1152,10 +1382,14 @@ def search():
         _fetch_reactions_map(get_db(), 'post', [p['id'] for p in posts], viewer_id)
         if posts else {}
     )
-    return render_template(
-        'search.html', q=q, users=users, posts=posts, reactions_map=reactions_map,
+    polls_map = (
+        _fetch_polls_map(get_db(), [p['id'] for p in posts], viewer_id)
+        if posts else {}
     )
-
+    return render_template(
+        'search.html', q=q, users=users, posts=posts,
+        reactions_map=reactions_map, polls_map=polls_map,
+    )
 
 @app.route('/search/quick')
 def search_quick():
@@ -1500,9 +1734,11 @@ def saved_posts_list():
     reactions_map = _fetch_reactions_map(
         conn, 'post', [p['id'] for p in posts], user['id']
     )
+    polls_map = _fetch_polls_map(conn, [p['id'] for p in posts], user['id'])
     return render_template(
         'saved.html', posts=posts, page=page, total_pages=total_pages,
         total=total, on_saved_page=True, reactions_map=reactions_map,
+        polls_map=polls_map,
     )
 
 # ---------------------------------------------------------------------------
@@ -2084,6 +2320,7 @@ def delete_photo(post_id):
             'UPDATE users SET pinned_post_id = NULL WHERE pinned_post_id = ?',
             (post_id,)
         )
+        _delete_post_poll(conn, post_id)
         conn.execute('DELETE FROM posts WHERE id = ?', (post_id,))
     conn.commit()
 
@@ -3267,8 +3504,10 @@ def profile(username):
             conn, 'post', [p['id'] for p in posts], viewer_id
         )
 
+    polls_map = _fetch_polls_map(conn, [p['id'] for p in posts], viewer_id)
     return render_template(
         'profile.html', user=user, posts=posts,
+        polls_map=polls_map,
         page=page, total_pages=total_pages,
         friends_count=friends_count,
         friends_preview=friends_preview,
@@ -3336,7 +3575,11 @@ def post_detail(post_id):
     if is_blocked(conn, viewer_id, post['user_id']):
         abort(403)
     reactions_map = _fetch_reactions_map(conn, 'post', [post['id']], viewer_id)
-    return render_template('post_detail.html', post=post, reactions_map=reactions_map)
+    polls_map = _fetch_polls_map(conn, [post['id']], viewer_id)
+    return render_template(
+        'post_detail.html', post=post,
+        reactions_map=reactions_map, polls_map=polls_map,
+    )
 
 
 @app.route('/notifications')
@@ -3435,7 +3678,15 @@ def _thread_sig(thread):
         if rows:
             blob = '|'.join(f'{r[0]}:{r[1]}' for r in rows)
             rx_sig = zlib.crc32(blob.encode('utf-8'))
-    return f'{len(thread)}-{latest_id}-{read_count}-{rx_sig}'
+    edit_sig = 0
+    if thread:
+        edits = '|'.join(
+            f"{m['id']}:{m['edited_at']}:{m['content']}"
+            for m in thread if m['edited_at']
+        )
+        if edits:
+            edit_sig = zlib.crc32(edits.encode('utf-8'))
+    return f'{len(thread)}-{latest_id}-{read_count}-{rx_sig}-{edit_sig}'
 
 
 @app.route('/messages')
@@ -3541,6 +3792,67 @@ def chat(username):
         is_chat_blocked=is_chat_blocked, can_dm=can_dm,
         msg_reactions=msg_reactions,
     )
+
+@app.route('/messages/edit/<int:msg_id>', methods=['GET', 'POST'])
+def edit_message(msg_id):
+    """Inline-редактирование своего сообщения в диалоге (HTMX)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    msg = conn.execute(
+        'SELECT * FROM messages WHERE id = ?', (msg_id,)
+    ).fetchone()
+    if not msg:
+        abort(404)
+    if msg['sender_id'] != user['id']:
+        abort(403)
+    if is_blocked(conn, msg['sender_id'], msg['receiver_id']):
+        abort(403)
+
+    if request.method == 'GET':
+        if request.args.get('cancel') == '1':
+            return render_template('_message_edit.html', msg=msg, cancel=True)
+        return render_template('_message_edit.html', msg=msg, error=None)
+
+    content = request.form.get('content', '').strip()
+    error = None
+    if not content:
+        error = 'Сообщение не может быть пустым'
+    elif len(content) > COMMENTS_MAX_LEN:
+        error = f'Сообщение длиннее {COMMENTS_MAX_LEN} символов'
+
+    partner = conn.execute(
+        'SELECT * FROM users WHERE id = ?', (msg['receiver_id'],)
+    ).fetchone()
+
+    if error:
+        if request.headers.get('HX-Request'):
+            resp = Response(render_template(
+                '_message_edit.html', msg=msg, content=content, error=error,
+            ))
+            resp.headers['HX-Retarget'] = f'#msg-body-{msg_id}'
+            resp.headers['HX-Reswap'] = 'innerHTML'
+            return resp
+        return redirect(url_for('chat', username=partner['username']))
+
+    conn.execute(
+        'UPDATE messages SET content = ?, edited_at = ? WHERE id = ?',
+        (content, datetime.now().isoformat(timespec='seconds'), msg_id),
+    )
+    conn.commit()
+
+    if request.headers.get('HX-Request'):
+        thread = _get_thread(conn, user['id'], partner['id'])
+        msg_reactions = _fetch_reactions_map(
+            conn, 'message', [m['id'] for m in thread], user['id']
+        )
+        return render_template(
+            '_messages_thread.html', partner=partner, thread=thread,
+            msg_reactions=msg_reactions,
+        )
+    return redirect(url_for('chat', username=partner['username']))
 
 @app.route('/messages/delete/<int:msg_id>', methods=['POST'])
 def delete_message(msg_id):
