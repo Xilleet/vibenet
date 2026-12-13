@@ -22,6 +22,7 @@
           hx-encoding="multipart/form-data"
           hx-target="{{ '#photos-gallery-wrap' if upload_from == 'gallery' else '#profile-photos-card' }}"
           hx-swap="outerHTML"
+          hx-on::after-request="if (event.detail.successful && !event.detail.xhr.getResponseHeader('X-Upload-Error')) this.closest('dialog').close()"
           class="mt-4 space-y-3">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 

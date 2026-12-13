@@ -70,6 +70,10 @@ ENDPOINT_GROUPS = {
     'friend_decline': 'write',
     'toggle_block': 'write',
     'profile_status': 'write',
+    'profile_detail': 'write',
+    'profile_link': 'write',
+    'upload_photo': 'write',
+    'toggle_mute': 'write',
     'chat': 'messages',
     'report': 'write',
 }

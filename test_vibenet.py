@@ -3115,6 +3115,187 @@ def test_migrations_027_idempotent(client):
     conn.close()
     assert {'website', 'telegram', 'vk_url'}.issubset(cols)
 
+def test_delete_comment_preserves_comments_disabled(client):
+    """Удаление комментария под постом с выключенными комментариями не
+    должно возвращать форму ввода в ответе HTMX."""
+    login(client, 'ivan', 'ivan123')
+    pid = _create_post(client, 'пост для теста удаления', comments_enabled=True)
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post(f'/post/{pid}/comments', data={
+        'content': 'коммент под снос', 'csrf_token': token,
+    })
+    _set_comments_enabled(pid, False)
+
+    conn = db.connect_db()
+    cid = conn.execute(
+        'SELECT id FROM comments WHERE post_id = ? ORDER BY id DESC LIMIT 1',
+        (pid,),
+    ).fetchone()['id']
+    conn.close()
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post(f'/comment/{cid}/delete', data={'csrf_token': token})
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert 'Автор отключил комментарии' in html
+    assert 'Ваш комментарий...' not in html
 
 
+def test_search_hides_blocked_users_and_posts(client):
+    """Поиск (/search и /search/quick) не показывает заблокированных
+    пользователей и их публикации."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token})
 
+    html = client.get('/search?q=дизайнер').get_data(as_text=True)
+    assert 'Мария Сидорова' not in html
+
+    html_posts = client.get('/search?q=логотип').get_data(as_text=True)
+    assert 'Сделала редизайн логотипа' not in html_posts
+
+    quick = client.get('/search/quick?q=мария').get_data(as_text=True)
+    assert 'Мария Сидорова' not in quick
+
+def test_gallery_upload_in_feed_zero_and_photos_list(client):
+    """Отдельно загруженное фото получает in_feed=0, появляется в
+    /profile/<user>/photos и виджете профиля, но не засоряет ленту,
+    стену постов и поиск."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    resp = client.post('/profile/ivan/photo?from_page=profile', data={
+        'image': (make_png(), 'gallery.png'),
+        'caption': 'Секретное фото в галерею',
+        'csrf_token': token,
+    }, content_type='multipart/form-data', headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    assert 'profile-photos-card' in resp.get_data(as_text=True)
+
+    conn = db.connect_db()
+    row = conn.execute(
+        'SELECT id, in_feed FROM posts ORDER BY id DESC LIMIT 1'
+    ).fetchone()
+    conn.close()
+    assert row['in_feed'] == 0
+
+    gallery_html = client.get('/profile/ivan/photos').get_data(as_text=True)
+    assert '1 фотография' in gallery_html
+
+    assert 'Секретное фото в галерею' not in client.get('/').get_data(as_text=True)
+    assert 'Секретное фото в галерею' not in client.get('/profile/ivan').get_data(as_text=True)
+    assert 'Секретное фото в галерею' not in client.get('/search?q=секретное').get_data(as_text=True)
+
+
+def test_gallery_upload_permissions_and_htmx_error(client):
+    """Чужой не может загружать фото в галерею (403); невалидный файл через
+    HTMX возвращает X-Upload-Error и текст ошибки без падения."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post('/profile/ivan/photo', data={
+        'image': (make_png(), 'x.png'), 'csrf_token': token,
+    }, content_type='multipart/form-data').status_code == 403
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/profile/ivan/photo?from_page=gallery', data={
+        'image': (io.BytesIO(b'not-an-image'), 'fake.png'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data', headers={'HX-Request': 'true'})
+    assert resp.status_code == 200
+    assert resp.headers.get('X-Upload-Error') == '1'
+    assert 'Файл не похож на картинку' in resp.get_data(as_text=True)
+
+
+def test_post_viewer_and_saved_respect_blocks(client):
+    """После блокировки /post/<id>/viewer и /post/<id>/save отдают 403,
+    а ранее сохранённый пост скрывается из /saved."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/post', data={
+        'content': 'Пост с фото для теста блокировки',
+        'image': (make_png(), 'pic.png'),
+        'csrf_token': token,
+    }, content_type='multipart/form-data')
+
+    conn = db.connect_db()
+    pid = conn.execute(
+        "SELECT id FROM posts WHERE content = 'Пост с фото для теста блокировки'"
+    ).fetchone()['id']
+    conn.close()
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.get(f'/post/{pid}/viewer').status_code == 200
+    assert client.post(f'/post/{pid}/save', data={'csrf_token': token}).status_code == 200
+
+    # Иван блокирует Марию
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token})
+
+    # Для Марии просмотрщик, сохранение и карточка в /saved закрыты
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.get(f'/post/{pid}/viewer').status_code == 403
+    assert client.post('/post/1/save', data={'csrf_token': token}).status_code == 403
+    saved_html = client.get('/saved').get_data(as_text=True)
+    assert 'Пост с фото для теста блокировки' not in saved_html
+    assert '0 записей в закладках' in saved_html
+
+def test_message_read_receipts_and_sig_polling(client):
+    """MSG-03: галочки Отправлено/Прочитано в треде и списке диалогов,
+    обновление sig при прочтении собеседником (204 -> 200 -> 204)."""
+    import re
+
+    # Мария отправляет сообщение Ивану -> статус «Отправлено», пока Иван не читал
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post('/messages/ivan', data={
+        'content': 'Читаешь?', 'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    html_before = resp.get_data(as_text=True)
+    assert 'aria-label="Отправлено"' in html_before
+    assert 'aria-label="Прочитано"' not in html_before
+
+    m_before = re.search(r'sig=(\d+-\d+-\d+)', html_before)
+    assert m_before is not None
+    sig_before = m_before.group(1)
+
+    # В списке диалогов у Марии тоже «Отправлено»
+    inbox_before = client.get('/messages').get_data(as_text=True)
+    assert 'aria-label="Отправлено"' in inbox_before
+
+    # Поллинг до прочтения Иваном молчит (204 — перерисовки нет)
+    assert client.get(f'/messages/ivan?partial=1&sig={sig_before}').status_code == 204
+
+    # Иван открывает диалог -> сообщение помечается прочитанным;
+    # у входящего сообщения чужие галочки не показываются
+    login(client, 'ivan', 'ivan123')
+    ivan_chat = client.get('/messages/maria').get_data(as_text=True)
+    assert 'Читаешь?' in ivan_chat
+    assert 'aria-label="Отправлено"' not in ivan_chat
+    assert 'aria-label="Прочитано"' not in ivan_chat
+
+    # Мария поллит со старым sig -> получает 200 и «Прочитано»
+    login(client, 'maria', 'maria123')
+    poll_after = client.get(f'/messages/ivan?partial=1&sig={sig_before}')
+    assert poll_after.status_code == 200
+    html_after = poll_after.get_data(as_text=True)
+    assert 'aria-label="Прочитано"' in html_after
+    assert 'aria-label="Отправлено"' not in html_after
+
+    m_after = re.search(r'sig=(\d+-\d+-\d+)', html_after)
+    assert m_after is not None
+    sig_after = m_after.group(1)
+    assert sig_after != sig_before
+
+    # Следующий полл с новым sig снова отдаёт 204
+    assert client.get(f'/messages/ivan?partial=1&sig={sig_after}').status_code == 204
+
+    # И в списке диалогов у Марии теперь «Прочитано»
+    inbox_after = client.get('/messages').get_data(as_text=True)
+    assert 'aria-label="Прочитано"' in inbox_after

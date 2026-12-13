@@ -820,7 +820,8 @@ def feed():
 
     if tab == 'friends':
         where_sql = f'''
-            WHERE (posts.user_id = ?
+            WHERE posts.in_feed = 1
+              AND (posts.user_id = ?
                OR posts.user_id IN (
                    SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END
                    FROM friendships
@@ -829,7 +830,7 @@ def feed():
         '''
         filter_params = (viewer_id, viewer_id, viewer_id, viewer_id, *hide_params)
     else:
-        where_sql = f'WHERE 1=1 {hide_sql}' if hide_sql else ''
+        where_sql = f'WHERE posts.in_feed = 1 {hide_sql}'
         filter_params = hide_params
 
     conn = get_db()
@@ -1092,18 +1093,23 @@ def search():
 
     if q:
         pattern = _like_pattern(q)
+        viewer_id = current_user()['id'] if current_user() else 0
         conn = get_db()
         users = conn.execute('''
             SELECT id, username, full_name, bio, avatar_path
             FROM users
-            WHERE ci_lower(username) LIKE ? ESCAPE '!'
+            WHERE (ci_lower(username) LIKE ? ESCAPE '!'
                OR ci_lower(full_name) LIKE ? ESCAPE '!'
-               OR ci_lower(bio) LIKE ? ESCAPE '!'
+               OR ci_lower(bio) LIKE ? ESCAPE '!')
+              AND users.id NOT IN (
+                  SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+                  UNION
+                  SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+              )
             ORDER BY full_name
             LIMIT 20
-        ''', (pattern, pattern, pattern)).fetchall()
+        ''', (pattern, pattern, pattern, viewer_id, viewer_id)).fetchall()
 
-        viewer_id = current_user()['id'] if current_user() else 0
         posts = conn.execute('''
             SELECT posts.*, users.username, users.full_name, users.avatar_path,
                    (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
@@ -1118,10 +1124,15 @@ def search():
                    ) AS saved
             FROM posts
             JOIN users ON posts.user_id = users.id
-            WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
+            WHERE posts.in_feed = 1 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
+              AND posts.user_id NOT IN (
+                  SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+                  UNION
+                  SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+              )
             ORDER BY posts.id DESC
             LIMIT 30
-        ''', (viewer_id, viewer_id, pattern)).fetchall()
+        ''', (viewer_id, viewer_id, pattern, viewer_id, viewer_id)).fetchall()
 
     return render_template('search.html', q=q, users=users, posts=posts)
 
@@ -1134,25 +1145,36 @@ def search_quick():
         return ''
 
     pattern = _like_pattern(q)
+    viewer_id = current_user()['id'] if current_user() else 0
     conn = get_db()
     users = conn.execute('''
         SELECT id, username, full_name, bio, avatar_path
         FROM users
-        WHERE ci_lower(username) LIKE ? ESCAPE '!'
+        WHERE (ci_lower(username) LIKE ? ESCAPE '!'
            OR ci_lower(full_name) LIKE ? ESCAPE '!'
-           OR ci_lower(bio) LIKE ? ESCAPE '!'
+           OR ci_lower(bio) LIKE ? ESCAPE '!')
+          AND users.id NOT IN (
+              SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+              UNION
+              SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+          )
         ORDER BY full_name
         LIMIT 5
-    ''', (pattern, pattern, pattern)).fetchall()
+    ''', (pattern, pattern, pattern, viewer_id, viewer_id)).fetchall()
 
     posts = conn.execute('''
         SELECT posts.id, posts.content, users.username, users.full_name
         FROM posts
         JOIN users ON posts.user_id = users.id
-        WHERE ci_lower(posts.content) LIKE ? ESCAPE '!'
+        WHERE posts.in_feed = 1 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
+          AND posts.user_id NOT IN (
+              SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+              UNION
+              SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+          )
         ORDER BY posts.created_at DESC, posts.id DESC
         LIMIT 3
-    ''', (pattern,)).fetchall()
+    ''', (pattern, viewer_id, viewer_id)).fetchall()
 
     return render_template('_quick_search.html', q=q, users=users, posts=posts)
 
@@ -1227,10 +1249,12 @@ def toggle_save(post_id):
 
     conn = get_db()
     post = conn.execute(
-        'SELECT id FROM posts WHERE id = ?', (post_id,)
+        'SELECT id, user_id FROM posts WHERE id = ?', (post_id,)
     ).fetchone()
     if not post:
         abort(404)
+    if is_blocked(conn, user['id'], post['user_id']):
+        abort(403)
 
     already_saved = conn.execute(
         'SELECT 1 FROM saved_posts WHERE post_id = ? AND user_id = ?',
@@ -1281,14 +1305,23 @@ def saved_posts_list():
     page = max(page, 1)
 
     conn = get_db()
-    total = conn.execute(
-        'SELECT COUNT(*) FROM saved_posts WHERE user_id = ?', (user['id'],)
-    ).fetchone()[0]
+    block_clause = '''
+        AND posts.user_id NOT IN (
+            SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
+            UNION
+            SELECT blocker_id FROM user_blocks WHERE blocked_id = ?
+        )
+    '''
+    total = conn.execute(f'''
+        SELECT COUNT(*) FROM saved_posts
+        JOIN posts ON saved_posts.post_id = posts.id
+        WHERE saved_posts.user_id = ? {block_clause}
+    ''', (user['id'], user['id'], user['id'])).fetchone()[0]
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
     offset = (page - 1) * POSTS_PER_PAGE
 
-    posts = conn.execute('''
+    posts = conn.execute(f'''
         SELECT posts.*, users.username, users.full_name, users.avatar_path,
                (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
                (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) AS comment_count,
@@ -1300,10 +1333,10 @@ def saved_posts_list():
         FROM saved_posts
         JOIN posts ON saved_posts.post_id = posts.id
         JOIN users ON posts.user_id = users.id
-        WHERE saved_posts.user_id = ?
+        WHERE saved_posts.user_id = ? {block_clause}
         ORDER BY saved_posts.id DESC
         LIMIT ? OFFSET ?
-    ''', (user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
+    ''', (user['id'], user['id'], user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
 
     return render_template(
         'saved.html', posts=posts, page=page, total_pages=total_pages,
@@ -1418,7 +1451,8 @@ def delete_comment(comment_id):
         abort(404)
 
     post = conn.execute(
-        'SELECT id, user_id FROM posts WHERE id = ?', (comment['post_id'],)
+        'SELECT id, user_id, comments_enabled FROM posts WHERE id = ?',
+        (comment['post_id'],)
     ).fetchone()
     if user['id'] not in (comment['user_id'], post['user_id']):
         abort(403)
@@ -1437,6 +1471,7 @@ def delete_comment(comment_id):
     return render_template(
         '_post_comments.html', post_id=post['id'],
         post_owner_id=post['user_id'], comments=comments, error=None,
+        comments_enabled=post['comments_enabled'],
     )
 
 # ---------------------------------------------------------------------------
@@ -1687,6 +1722,8 @@ def post_viewer(post_id):
     if not post or not post['image_path']:
         return ('<div class="p-10 text-center text-white/80 bg-black/85 rounded-2xl">'
                 'Фото не найдено или было удалено.</div>')
+    if is_blocked(conn, viewer_id, post['user_id']):
+        abort(403)
 
     # Фотолента автора: только посты с картинкой, от новых к старым.
     ids = [r['id'] for r in conn.execute('''
@@ -1714,14 +1751,45 @@ def post_viewer(post_id):
     )
 
 
+@app.route('/profile/<username>/photos')
+def photos_list(username):
+    """Страница фотогалереи пользователя (все фото: и из постов, и отдельные)."""
+    conn = get_db()
+    p_user = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not p_user:
+        abort(404)
+
+    me = current_user()
+    viewer_id = me['id'] if me else 0
+    is_owner = bool(me and me['id'] == p_user['id'])
+    am_blocking = is_blocked_by(conn, viewer_id, p_user['id'])
+    is_blocking_me = is_blocked_by(conn, p_user['id'], viewer_id)
+
+    if am_blocking or is_blocking_me:
+        photos = []
+    else:
+        photos = conn.execute('''
+            SELECT id, image_path, created_at
+            FROM posts
+            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+            ORDER BY id DESC
+        ''', (p_user['id'],)).fetchall()
+
+    return render_template(
+        'photos.html',
+        p_user=p_user,
+        photos=photos,
+        is_owner=is_owner,
+        am_blocking=am_blocking,
+        is_blocking_me=is_blocking_me,
+    )
+
+
 @app.route('/profile/<username>/photo', methods=['POST'])
 def upload_photo(username):
-    """Загрузка отдельного фото на свою стену (без текста поста).
-
-    Создаёт пост с пустым content и одной картинкой — так фото попадает в
-    общую фотоленту профиля и открывается в просмотрщике. Это и есть
-    «грузить фото отдельно, а не только чтобы подтягивалось к посту».
-    Альбомы пока не делаем (отдельная фича позже)."""
+    """Загрузка отдельного фото в галерею (in_feed = 0: не засоряет ленту и стену)."""
     user = current_user()
     if not user:
         return redirect(url_for('login'))
@@ -1730,28 +1798,79 @@ def upload_photo(username):
 
     conn = get_db()
     profile = conn.execute(
-        'SELECT id, username FROM users WHERE username = ?', (username,)
+        'SELECT * FROM users WHERE username = ?', (username,)
     ).fetchone()
     if not profile:
         abort(404)
 
-    file = request.files.get('photo')
-    if not file or not file.filename:
-        flash('Файл не выбран')
+    is_htmx = bool(request.headers.get('HX-Request'))
+    from_page = request.args.get('from_page', 'profile')
+
+    def _error_response(msg):
+        if is_htmx:
+            resp = Response(
+                f'<div id="upload-photo-error" hx-swap-oob="innerHTML">'
+                f'<p class="text-xs text-red-600">{msg}</p></div>'
+            )
+            resp.headers['HX-Reswap'] = 'none'
+            resp.headers['X-Upload-Error'] = '1'
+            return resp
+        flash(msg)
         return redirect(url_for('profile', username=username))
+
+    file = request.files.get('image') or request.files.get('photo')
+    if not file or not file.filename:
+        return _error_response('Файл не выбран')
 
     image_path, error = _save_post_image(file)
     if error:
-        flash(error)
-        return redirect(url_for('profile', username=username))
+        return _error_response(error)
 
+    caption = request.form.get('caption', '').strip()[:500]
     conn.execute(
-        'INSERT INTO posts (user_id, content, image_path, created_at) '
-        'VALUES (?, ?, ?, ?)',
-        (profile['id'], '', image_path,
+        'INSERT INTO posts (user_id, content, image_path, created_at, in_feed) '
+        'VALUES (?, ?, ?, ?, 0)',
+        (profile['id'], caption, image_path,
          datetime.now().isoformat(timespec='seconds'))
     )
     conn.commit()
+
+    if is_htmx:
+        if from_page == 'gallery':
+            photos = conn.execute('''
+                SELECT id, image_path, created_at
+                FROM posts
+                WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+                ORDER BY id DESC
+            ''', (profile['id'],)).fetchall()
+            word = plural_filter(len(photos), 'фотография', 'фотографии', 'фотографий')
+            gallery_html = render_template('_photos_gallery.html', photos=photos)
+            return (
+                f'{gallery_html}'
+                f'<p id="photos-page-count" hx-swap-oob="outerHTML" '
+                f'class="text-xs text-gray-500 mt-0.5">{len(photos)} {word}</p>'
+            )
+
+        photos_count = conn.execute('''
+            SELECT COUNT(*) FROM posts
+            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        ''', (profile['id'],)).fetchone()[0]
+        recent_photos = conn.execute('''
+            SELECT id, image_path, created_at
+            FROM posts
+            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+            ORDER BY id DESC
+            LIMIT 8
+        ''', (profile['id'],)).fetchall()
+        return render_template(
+            '_profile_photos.html',
+            user=profile,
+            recent_photos=recent_photos,
+            photos_count=photos_count,
+            is_blocking_me=False,
+            am_blocking=False,
+        )
+
     return redirect(url_for('profile', username=username))
 
 
@@ -2007,9 +2126,7 @@ PROFILE_DETAIL_FIELDS = {
 # profile_link — по образцу profile_detail, но с нормализацией при сохранении.
 # ---------------------------------------------------------------------------
 
-import re as _re_module  # локальный import чтобы не тащить наверх файла
-
-_TELEGRAM_RE = _re_module.compile(r'^[a-z0-9_]{5,32}$')
+_TELEGRAM_RE = re.compile(r'^[a-z0-9_]{5,32}$')
 
 
 def _normalize_website(raw):
@@ -2059,7 +2176,7 @@ def _normalize_vk(raw):
     if v.startswith('vk.com/'):
         return 'https://' + v
     # bare screen name (латиница/цифры/точка, без слешей) → https://vk.com/<name>
-    if _re_module.match(r'^[a-zA-Z0-9.]+$', v) and len(v) <= 64:
+    if re.match(r'^[a-zA-Z0-9.]+$', v) and len(v) <= 64:
         return f'https://vk.com/{v}'
     return ''
 
@@ -2907,7 +3024,8 @@ def profile(username):
         abort(404)
 
     total = conn.execute(
-        'SELECT COUNT(*) FROM posts WHERE user_id = ?', (user['id'],)
+        'SELECT COUNT(*) FROM posts WHERE user_id = ? AND in_feed = 1',
+        (user['id'],)
     ).fetchone()[0]
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
@@ -2937,7 +3055,7 @@ def profile(username):
                    ) AS saved
             FROM posts
             JOIN users ON posts.user_id = users.id
-            WHERE posts.user_id = ?
+            WHERE posts.user_id = ? AND posts.in_feed = 1
             ORDER BY (posts.id = ?) DESC, posts.id DESC
             LIMIT ? OFFSET ?
         ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
@@ -2966,6 +3084,11 @@ def profile(username):
     # Фотостатус: последние фото/граффити из постов автора (до 8 штук —
     # две строки сетки 4×N). Просмотрщик по клику листает ВСЕ фото автора,
     # а не только эти 8, поэтому превью больше делать не нужно.
+    photos_count = conn.execute('''
+        SELECT COUNT(*) FROM posts
+        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+    ''', (user['id'],)).fetchone()[0]
+
     recent_photos = conn.execute('''
         SELECT id, image_path, created_at
         FROM posts
@@ -2979,6 +3102,7 @@ def profile(username):
         page=page, total_pages=total_pages,
         friends_count=friends_count,
         friends_preview=friends_preview,
+        photos_count=photos_count,
         recent_photos=recent_photos,
         friend_state=friendship_state(conn, viewer_id, user['id']),
         on_profile_wall=True,
@@ -3078,6 +3202,7 @@ def _get_dialogs(conn, user_id):
         SELECT u.id, u.username, u.full_name, u.avatar_path,
                m.content AS last_content,
                m.sender_id AS last_sender_id,
+               m.is_read AS last_is_read,
                m.created_at AS last_at,
                (SELECT COUNT(*) FROM messages m2
                 WHERE m2.sender_id = u.id
@@ -3111,6 +3236,20 @@ def _get_thread(conn, user_id, partner_id):
         ORDER BY m.id DESC
         LIMIT 100
     ''', (user_id, partner_id, partner_id, user_id)).fetchall()
+
+
+@app.template_filter('thread_sig')
+def _thread_sig(thread):
+    """Единая сигнатура диалога (len-latest_id-read_count) для chat() и _messages_thread.html.
+
+    ВАЖНО: не дублировать расчёт в Jinja (например через selectattr на sqlite3.Row)!
+    Если шаблон и Python посчитают разную строку sig, поллинг будет каждый раз
+    не совпадать с current_sig, возвращать 200 вместо 204 и перерисовывать чат
+    каждые 3 секунды. Любые новые поля в sig (редактирование, реакции и т.д.)
+    добавляются строго здесь — оба места сразу получат одинаковое значение."""
+    latest_id = thread[0]['id'] if thread else 0
+    read_count = sum(1 for m in thread if m['is_read'])
+    return f'{len(thread)}-{latest_id}-{read_count}'
 
 
 @app.route('/messages')
@@ -3187,7 +3326,7 @@ def chat(username):
     thread = _get_thread(conn, user['id'], partner['id'])
     if request.args.get('partial') == '1':
         latest_id = thread[0]['id'] if thread else 0
-        current_sig = f'{len(thread)}-{latest_id}'
+        current_sig = _thread_sig(thread)
         sig = request.args.get('sig')
         after = request.args.get('after', type=int)
 
