@@ -59,6 +59,7 @@ LIMITS = {
 # и не ломается на динамических сегментах /post/123/comments.
 ENDPOINT_GROUPS = {
     'login': 'auth_login',
+    'staff_login': 'auth_login',
     'register': 'auth_register',
     'create_post': 'write',
     'post_comments': 'write',

@@ -3612,3 +3612,160 @@ def test_poll_multiple_choice_votes(client):
     assert resp.status_code == 200
     assert '1 голос' in html
     assert html.count('100%') == 2
+
+def test_staff_login_hidden_from_plain_user_and_works_for_staff(client):
+    """Без валидного одноразового токена /staff всегда отдаёт 404;
+    валидный токен пускает в /moderation один раз и гасится."""
+    from app import _issue_staff_token
+
+    # Без токена -> 404 для всех (аноним, обычный юзер, модератор)
+    assert client.get('/staff').status_code == 404
+    assert client.get('/staff?t=wrong-token').status_code == 404
+
+    login(client, 'maria', 'maria123')
+    assert client.get('/staff').status_code == 404
+
+    # Выдаём токен модератору Ивану
+    _set_role('ivan', 'moderator')
+    conn = db.connect_db()
+    raw = _issue_staff_token(conn, 1, ttl_seconds=60)
+    conn.commit()
+    conn.close()
+
+    # Переход по одноразовому токену (даже поверх текущей сессии Марии) -> логинит Ивана в /moderation
+    resp = client.get(f'/staff?t={raw}', follow_redirects=True)
+    assert resp.status_code == 200
+    assert 'Модераторская панель' in resp.get_data(as_text=True)
+    with client.session_transaction() as sess:
+        assert sess.get('user_id') == 1
+
+    # Повторное использование того же токена -> 404
+    assert client.get(f'/staff?t={raw}').status_code == 404
+
+    # Просроченный токен -> 404
+    conn = db.connect_db()
+    expired_raw = _issue_staff_token(conn, 1, ttl_seconds=-10)
+    conn.commit()
+    conn.close()
+    assert client.get(f'/staff?t={expired_raw}').status_code == 404
+
+    # Токен на обычного пользователя (role='user') -> 404
+    conn = db.connect_db()
+    user_raw = _issue_staff_token(conn, 2, ttl_seconds=60)
+    conn.commit()
+    conn.close()
+    assert client.get(f'/staff?t={user_raw}').status_code == 404
+
+
+def test_admin_hidden_from_regular_search(client):
+    """Служебный аккаунт admin не выдаётся в поиске обычным пользователям."""
+    from werkzeug.security import generate_password_hash
+    conn = db.connect_db()
+    conn.execute(
+        'INSERT INTO users (username, full_name, bio, created_at, password_hash, role) '
+        "VALUES ('admin', 'Администратор VibeNet', '', '2026-01-01T00:00:00', ?, 'admin')",
+        (generate_password_hash('SecretAdmin123'),),
+    )
+    conn.commit()
+    conn.close()
+
+    login(client, 'maria', 'maria123')
+    assert 'Администратор VibeNet' not in client.get('/search?q=admin').get_data(as_text=True)
+    assert 'Администратор VibeNet' not in client.get('/search/quick?q=admin').get_data(as_text=True)
+
+    _set_role('ivan', 'moderator')
+    login(client, 'ivan', 'ivan123')
+    assert 'Администратор VibeNet' in client.get('/search?q=admin').get_data(as_text=True)
+
+
+def test_moderation_hide_and_unhide_post_and_comment_and_log(client):
+    """SAFE-09 v2 / SAFE-10: скрытие и восстановление постов/комментов, журнал действий."""
+    _set_role('alex', 'moderator')
+
+    # Мария оставляет комментарий на посте 1 Ивана
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/post/1/comments', data={
+        'content': 'Плохой коммент', 'csrf_token': token,
+    })
+    conn = db.connect_db()
+    cid = conn.execute('SELECT id FROM comments ORDER BY id DESC LIMIT 1').fetchone()['id']
+    conn.close()
+
+    c_rid = _make_report('ivan', 'comment', cid, reason='Оскорбление или угрозы')
+    p_rid = _make_report('maria', 'post', 1, reason='Спам')
+
+    # Модератор Алекс скрывает комментарий и пост
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    resp = client.post(f'/moderation/{c_rid}/hide', data={'csrf_token': token}, follow_redirects=True)
+    assert 'Контент скрыт' in resp.get_data(as_text=True)
+
+    # Обычный юзер Иван видит заглушку вместо скрытого комментария
+    login(client, 'ivan', 'ivan123')
+    c_html = client.get('/post/1/comments').get_data(as_text=True)
+    assert 'Комментарий скрыт модератором' in c_html
+    assert 'Плохой коммент' not in c_html
+
+    # Модератор Алекс скрывает пост 1 -> обычный юзер не видит пост в ленте/поиске/по прямой ссылке
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    client.post(f'/moderation/{p_rid}/hide', data={'csrf_token': token})
+
+    login(client, 'ivan', 'ivan123')
+    assert 'поднял Flask' not in client.get('/').get_data(as_text=True)
+    assert 'поднял Flask' not in client.get('/profile/ivan').get_data(as_text=True)
+    assert 'поднял Flask' not in client.get('/search?q=Flask').get_data(as_text=True)
+    assert client.get('/post/1').status_code == 404
+
+    # Модератор видит и пост (с плашкой), и журнал действий, и может восстановить
+    login(client, 'alex', 'alex123')
+    assert 'Публикация скрыта модератором' in client.get('/post/1').get_data(as_text=True)
+    log_html = client.get('/moderation?tab=log').get_data(as_text=True)
+    assert 'hide_post' in log_html
+    assert 'hide_comment' in log_html
+
+    token = csrf(client)
+    unhide_resp = client.post(
+        '/moderation/content/post/1/unhide',
+        data={'csrf_token': token}, follow_redirects=True,
+    )
+    assert 'Контент восстановлен' in unhide_resp.get_data(as_text=True)
+    assert 'unhide_post' in unhide_resp.get_data(as_text=True)
+
+    login(client, 'ivan', 'ivan123')
+    assert client.get('/post/1').status_code == 200
+
+
+def test_moderation_team_roles_admin_only(client):
+    """Назначать и снимать модераторов может только admin (модератору -> 403)."""
+    _set_role('alex', 'moderator')
+    _set_role('ivan', 'admin')
+
+    # Модератор не имеет доступа к вкладке Команда и смене ролей
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.get('/moderation?tab=team').status_code == 403
+    assert client.post('/moderation/roles', data={
+        'username': 'maria', 'role': 'moderator', 'csrf_token': token,
+    }).status_code == 403
+
+    # Admin назначает Марию модератором, но не может снять роль с самого себя
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    resp = client.post('/moderation/roles', data={
+        'username': 'maria', 'role': 'moderator', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'Роль пользователя обновлена' in resp.get_data(as_text=True)
+
+    prot = client.post('/moderation/roles', data={
+        'username': 'ivan', 'role': 'user', 'csrf_token': token,
+    }, follow_redirects=True)
+    assert 'Нельзя изменить роль' in prot.get_data(as_text=True)
+
+    conn = db.connect_db()
+    m_role = conn.execute("SELECT role FROM users WHERE username='maria'").fetchone()['role']
+    i_role = conn.execute("SELECT role FROM users WHERE username='ivan'").fetchone()['role']
+    conn.close()
+    assert m_role == 'moderator'
+    assert i_role == 'admin'

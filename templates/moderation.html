@@ -10,9 +10,7 @@
             <div>
                 <h1 class="text-xl font-semibold text-gray-900">Модераторская панель</h1>
                 <p class="mt-1 text-sm text-gray-500 leading-relaxed">
-                    Очередь жалоб от пользователей. <span class="font-medium text-gray-700">«Принять»</span> —
-                    жалоба обоснована, меры приняты; <span class="font-medium text-gray-700">«Отклонить»</span> —
-                    нарушения нет, контент остаётся. Действие фиксирует кто и когда закрыл жалобу.
+                    Разбор жалоб, скрытие/восстановление публикаций и комментариев, журнал действий.
                 </p>
             </div>
             {% if is_admin %}
@@ -26,19 +24,196 @@
             {% endif %}
         </div>
 
-        {% if request.args.get('done') == 'closed' %}
-        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 dark:text-emerald-300 dark:bg-emerald-950/40 dark:border-emerald-800/50 rounded-lg px-3 py-2">
+        {% set done = request.args.get('done') %}
+        {% if done == 'closed' %}
+        <p class="mt-4 text-sm text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-800/50 rounded-lg px-3 py-2">
             Жалоба закрыта.
         </p>
-        {% elif request.args.get('done') == 'already-closed' %}
-        <p class="mt-4 text-sm text-amber-700 bg-amber-50/70 border border-amber-100 dark:text-amber-300 dark:bg-amber-950/40 dark:border-amber-800/50 rounded-lg px-3 py-2">
+        {% elif done == 'hidden' %}
+        <p class="mt-4 text-sm text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-800/50 rounded-lg px-3 py-2">
+            Контент скрыт, открытые жалобы по нему закрыты.
+        </p>
+        {% elif done == 'unhidden' %}
+        <p class="mt-4 text-sm text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-800/50 rounded-lg px-3 py-2">
+            Контент восстановлен.
+        </p>
+        {% elif done == 'already-closed' %}
+        <p class="mt-4 text-sm text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-800/50 rounded-lg px-3 py-2">
             Жалоба уже была закрыта — повторное действие не требуется.
+        </p>
+        {% elif done == 'role-updated' %}
+        <p class="mt-4 text-sm text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-800/50 rounded-lg px-3 py-2">
+            Роль пользователя обновлена.
+        </p>
+        {% elif done == 'not-found' %}
+        <p class="mt-4 text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 rounded-lg px-3 py-2">
+            Пользователь с таким никнеймом не найден.
+        </p>
+        {% elif done == 'protected' %}
+        <p class="mt-4 text-sm text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-800/50 rounded-lg px-3 py-2">
+            Нельзя изменить роль root-admin или самого себя через интерфейс.
         </p>
         {% endif %}
 
-        {# Фильтры по статусу + счётчики. Активный фильтр подсвечен, как
-           активный раздел в левом меню (тот же токен bg-[#0077FF]/10). #}
-        <div class="mt-5 flex flex-wrap items-center gap-2 text-sm">
+        <!-- Главные вкладки панели -->
+        {% set tab_active = 'bg-[#0077FF] text-white font-medium' %}
+        {% set tab_idle = 'bg-gray-100 text-gray-700 hover:bg-gray-200' %}
+        <div class="mt-5 pb-4 border-b border-gray-100 flex flex-wrap items-center gap-2 text-sm">
+            <a href="{{ url_for('moderation', tab='reports') }}"
+               class="rounded-lg px-3.5 py-1.5 transition {{ tab_active if tab != 'log' and tab != 'team' else tab_idle }}">
+                Жалобы{% if counts and counts['open'] %} ({{ counts['open'] }}){% endif %}
+            </a>
+            <a href="{{ url_for('moderation', tab='log') }}"
+               class="rounded-lg px-3.5 py-1.5 transition {{ tab_active if tab == 'log' else tab_idle }}">
+                Журнал и скрытое
+            </a>
+            {% if is_admin %}
+            <a href="{{ url_for('moderation', tab='team') }}"
+               class="rounded-lg px-3.5 py-1.5 transition {{ tab_active if tab == 'team' else tab_idle }}">
+                Команда
+            </a>
+            {% endif %}
+        </div>
+
+        {% if tab == 'log' %}
+        <!-- ВКЛАДКА: Журнал и скрытый контент -->
+        <div class="mt-5 space-y-6">
+            <div>
+                <h2 class="text-sm font-semibold text-gray-900 mb-2">Скрытый контент</h2>
+                {% if hidden_posts or hidden_comments %}
+                <div class="divide-y divide-gray-100 border border-gray-100 rounded-xl px-3">
+                    {% for p in hidden_posts %}
+                    <div class="py-2.5 flex items-center justify-between gap-3 text-sm">
+                        <div class="min-w-0">
+                            <span class="text-xs text-gray-400">Публикация #{{ p.id }} · @{{ p.username }}</span>
+                            <a href="{{ url_for('post_detail', post_id=p.id) }}" target="_blank"
+                               class="block text-gray-800 truncate hover:text-[#0077FF]">
+                                {{ p.content or '(без текста)' }}
+                            </a>
+                        </div>
+                        <form method="post" action="{{ url_for('moderation_unhide', target_type='post', target_id=p.id) }}" class="shrink-0">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit"
+                                    class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
+                                Восстановить
+                            </button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                    {% for c in hidden_comments %}
+                    <div class="py-2.5 flex items-center justify-between gap-3 text-sm">
+                        <div class="min-w-0">
+                            <span class="text-xs text-gray-400">Комментарий #{{ c.id }} к посту #{{ c.post_id }} · @{{ c.username }}</span>
+                            <a href="{{ url_for('post_detail', post_id=c.post_id) }}" target="_blank"
+                               class="block text-gray-800 truncate hover:text-[#0077FF]">
+                                {{ c.content }}
+                            </a>
+                        </div>
+                        <form method="post" action="{{ url_for('moderation_unhide', target_type='comment', target_id=c.id) }}" class="shrink-0">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit"
+                                    class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium px-3 py-1.5 rounded-lg transition">
+                                Восстановить
+                            </button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-xs text-gray-400">Скрытых публикаций и комментариев нет.</p>
+                {% endif %}
+            </div>
+
+            <div>
+                <h2 class="text-sm font-semibold text-gray-900 mb-2">Журнал действий модераторов</h2>
+                {% if actions_log %}
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs">
+                        <thead>
+                            <tr class="text-left uppercase tracking-wide text-gray-400 border-b border-gray-100">
+                                <th class="py-2 pr-3 font-medium">Когда</th>
+                                <th class="py-2 pr-3 font-medium">Кто</th>
+                                <th class="py-2 pr-3 font-medium">Действие</th>
+                                <th class="py-2 pr-3 font-medium">Объект</th>
+                                <th class="py-2 font-medium">Детали</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                            {% for a in actions_log %}
+                            <tr>
+                                <td class="py-2 pr-3 text-gray-500 whitespace-nowrap">{{ a.created_at | short_dt }}</td>
+                                <td class="py-2 pr-3 text-gray-800">@{{ a.actor_username or '?' }}</td>
+                                <td class="py-2 pr-3 font-mono text-[#0077FF]">{{ a.action }}</td>
+                                <td class="py-2 pr-3 text-gray-600">{{ a.target_type }} #{{ a.target_id }}</td>
+                                <td class="py-2 text-gray-500">{{ a.details or '—' }}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <p class="text-xs text-gray-400">Журнал пока пуст.</p>
+                {% endif %}
+            </div>
+        </div>
+
+        {% elif tab == 'team' and is_admin %}
+        <!-- ВКЛАДКА: Управление ролями (только для root-admin) -->
+        <div class="mt-5 space-y-5">
+            <form method="post" action="{{ url_for('moderation_roles') }}"
+                  class="flex flex-wrap items-end gap-3 p-4 rounded-xl bg-gray-50 border border-gray-100">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label class="flex-1 min-w-[180px] text-xs">
+                    <span class="block font-medium text-gray-700 mb-1">Никнейм пользователя</span>
+                    <input type="text" name="username" required placeholder="ivan"
+                           class="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-[#0077FF]">
+                </label>
+                <label class="w-40 text-xs">
+                    <span class="block font-medium text-gray-700 mb-1">Роль</span>
+                    <select name="role"
+                            class="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-[#0077FF]">
+                        <option value="moderator">Модератор</option>
+                        <option value="user">Обычный юзер</option>
+                    </select>
+                </label>
+                <button type="submit"
+                        class="bg-[#0077FF] hover:bg-[#0066DD] text-white text-xs font-medium px-4 py-2 rounded-lg transition">
+                    Назначить
+                </button>
+            </form>
+
+            <div>
+                <h2 class="text-sm font-semibold text-gray-900 mb-2">Текущая команда</h2>
+                <div class="divide-y divide-gray-100 border border-gray-100 rounded-xl px-3">
+                    {% for s in staff_users %}
+                    <div class="py-2.5 flex items-center justify-between gap-3 text-sm">
+                        <div>
+                            <span class="font-medium text-gray-900">{{ s.full_name }}</span>
+                            <span class="text-xs text-gray-400 ml-1">@{{ s.username }}</span>
+                            <span class="ml-2 text-[11px] px-2 py-0.5 rounded-full {% if s.role == 'admin' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}bg-gray-100 text-gray-600{% endif %}">
+                                {{ s.role }}
+                            </span>
+                        </div>
+                        {% if s.role == 'moderator' %}
+                        <form method="post" action="{{ url_for('moderation_roles') }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="username" value="{{ s.username }}">
+                            <input type="hidden" name="role" value="user">
+                            <button type="submit"
+                                    class="text-xs text-gray-400 hover:text-red-600 hover:underline transition">
+                                Снять права
+                            </button>
+                        </form>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        {% else %}
+        <!-- ВКЛАДКА: Очередь жалоб -->
+        <div class="mt-4 flex flex-wrap items-center gap-2 text-sm">
             {% set active = 'bg-[#0077FF]/10 text-[#0077FF] font-medium' %}
             {% set idle = 'text-gray-600 hover:bg-gray-100' %}
             <a href="{{ url_for('moderation', status='open') }}"
@@ -100,9 +275,9 @@
                         </td>
                         <td class="py-3 pr-4">
                             {% if r.status == 'open' %}
-                            <span class="inline-flex items-center text-xs font-medium text-amber-700 bg-amber-50 rounded-full dark:text-amber-300 dark:bg-amber-500/15 px-2 py-0.5">открыта</span>
+                            <span class="inline-flex items-center text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/15 rounded-full px-2 py-0.5">открыта</span>
                             {% elif r.status == 'reviewed' %}
-                            <span class="inline-flex items-center text-xs font-medium text-emerald-700 bg-emerald-50 rounded-full dark:text-emerald-300 dark:bg-emerald-500/15 px-2 py-0.5">принята</span>
+                            <span class="inline-flex items-center text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/15 rounded-full px-2 py-0.5">принята</span>
                             {% elif r.status == 'dismissed' %}
                             <span class="inline-flex items-center text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2 py-0.5">отклонена</span>
                             {% endif %}
@@ -114,7 +289,17 @@
                         </td>
                         <td class="py-3 text-right whitespace-nowrap">
                             {% if r.status == 'open' %}
+                            {% if r.target_type in ('post', 'comment') %}
                             <form method="post" class="inline"
+                                  action="{{ url_for('moderation_hide', report_id=r.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit"
+                                        class="inline-flex items-center bg-red-600 hover:bg-red-700 text-white text-xs font-medium px-2.5 py-1.5 rounded-lg transition">
+                                    Скрыть и принять
+                                </button>
+                            </form>
+                            {% endif %}
+                            <form method="post" class="inline ml-1"
                                   action="{{ url_for('moderation_resolve', report_id=r.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit"
@@ -149,6 +334,7 @@
             В этом разделе пока пусто.
             {% endif %}
         </div>
+        {% endif %}
         {% endif %}
     </div>
 </div>

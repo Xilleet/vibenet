@@ -48,7 +48,14 @@
                        class="text-gray-400 hover:text-red-600 ml-2 transition">пожаловаться</a>
                     {% endif %}
                 </p>
+                {% if c.is_hidden %}
+                <p class="text-xs italic text-gray-400">Комментарий скрыт модератором.</p>
+                {% if is_moderator %}
+                <p class="text-xs text-gray-400/80 whitespace-pre-wrap mt-0.5 line-through">{{ c.content }}</p>
+                {% endif %}
+                {% else %}
                 <p class="text-sm leading-relaxed whitespace-pre-wrap">{{ c.content }}</p>
+                {% endif %}
             </div>
         </div>
         {% endfor %}

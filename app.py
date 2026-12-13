@@ -23,12 +23,19 @@ VibeNet — мини-соцсеть на Flask.
   POST /logout                — выйти
 """
 
+import argparse
+import getpass
+import hashlib
 import os
 import re
 import secrets
+import socket
+import sys
+import threading
 import time
+import webbrowser
 import zlib
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import (
     Flask,
@@ -52,7 +59,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import logging_config
-from db import close_db, get_db
+from db import close_db, connect_db, get_db
 from logging_config import (
     log_access as log_access_event,
 )
@@ -224,7 +231,9 @@ BIO_MAX_LEN = 500
 # nav_poll — уже отдаёт 204 без пользователя, редиректить его незачем
 #   (он и так тихий).
 # static — ассеты; require_auth их не касается.
-PUBLIC_ENDPOINTS = {'feed', 'login', 'register', 'logout', 'nav_poll', 'static'}
+PUBLIC_ENDPOINTS = {
+    'feed', 'login', 'register', 'logout', 'staff_login', 'nav_poll', 'static',
+}
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +269,9 @@ def current_user():
             # её выдачи. session_version может отсутствовать в сессии
             # (cookie, выданная до миграции 025) — трактуем как 0, что
             # корректно валит её, как только хоть один revoke случится.
-            db_ver = user['session_version'] if 'session_version' in user.keys() else 0
-            sess_ver = session.get('session_version', 0)
+            db_ver = int(user['session_version'] or 0) if 'session_version' in user.keys() else 0
+            raw_ver = session.get('session_version', 0)
+            sess_ver = raw_ver if type(raw_ver) is int else -1
             if sess_ver < db_ver:
                 # Сессия устарела — сбрасываем. Не abort(403) и не redirect,
                 # чтобы behaviour совпадало с обычным «никто не залогинен»:
@@ -825,7 +835,7 @@ def feed():
 
     if tab == 'friends':
         where_sql = f'''
-            WHERE posts.in_feed = 1
+            WHERE posts.in_feed = 1 AND posts.is_hidden = 0
               AND (posts.user_id = ?
                OR posts.user_id IN (
                    SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END
@@ -835,7 +845,7 @@ def feed():
         '''
         filter_params = (viewer_id, viewer_id, viewer_id, viewer_id, *hide_params)
     else:
-        where_sql = f'WHERE posts.in_feed = 1 {hide_sql}'
+        where_sql = f'WHERE posts.in_feed = 1 AND posts.is_hidden = 0 {hide_sql}'
         filter_params = hide_params
 
     conn = get_db()
@@ -1338,12 +1348,16 @@ def search():
         pattern = _like_pattern(q)
         viewer_id = current_user()['id'] if current_user() else 0
         conn = get_db()
-        users = conn.execute('''
+        hide_admin_sql = (
+            "" if is_moderator(current_user()) else "AND users.username != 'admin'"
+        )
+        users = conn.execute(f'''
             SELECT id, username, full_name, bio, avatar_path
             FROM users
             WHERE (ci_lower(username) LIKE ? ESCAPE '!'
                OR ci_lower(full_name) LIKE ? ESCAPE '!'
                OR ci_lower(bio) LIKE ? ESCAPE '!')
+              {hide_admin_sql}
               AND users.id NOT IN (
                   SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
                   UNION
@@ -1367,7 +1381,7 @@ def search():
                    ) AS saved
             FROM posts
             JOIN users ON posts.user_id = users.id
-            WHERE posts.in_feed = 1 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
+            WHERE posts.in_feed = 1 AND posts.is_hidden = 0 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
               AND posts.user_id NOT IN (
                   SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
                   UNION
@@ -1401,12 +1415,16 @@ def search_quick():
     pattern = _like_pattern(q)
     viewer_id = current_user()['id'] if current_user() else 0
     conn = get_db()
-    users = conn.execute('''
+    hide_admin_sql = (
+        "" if is_moderator(current_user()) else "AND users.username != 'admin'"
+    )
+    users = conn.execute(f'''
         SELECT id, username, full_name, bio, avatar_path
         FROM users
         WHERE (ci_lower(username) LIKE ? ESCAPE '!'
            OR ci_lower(full_name) LIKE ? ESCAPE '!'
            OR ci_lower(bio) LIKE ? ESCAPE '!')
+          {hide_admin_sql}
           AND users.id NOT IN (
               SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
               UNION
@@ -1420,7 +1438,7 @@ def search_quick():
         SELECT posts.id, posts.content, users.username, users.full_name
         FROM posts
         JOIN users ON posts.user_id = users.id
-        WHERE posts.in_feed = 1 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
+        WHERE posts.in_feed = 1 AND posts.is_hidden = 0 AND ci_lower(posts.content) LIKE ? ESCAPE '!'
           AND posts.user_id NOT IN (
               SELECT blocked_id FROM user_blocks WHERE blocker_id = ?
               UNION
@@ -1708,7 +1726,7 @@ def saved_posts_list():
     total = conn.execute(f'''
         SELECT COUNT(*) FROM saved_posts
         JOIN posts ON saved_posts.post_id = posts.id
-        WHERE saved_posts.user_id = ? {block_clause}
+        WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
     ''', (user['id'], user['id'], user['id'])).fetchone()[0]
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
     page = min(page, total_pages)
@@ -1726,7 +1744,7 @@ def saved_posts_list():
         FROM saved_posts
         JOIN posts ON saved_posts.post_id = posts.id
         JOIN users ON posts.user_id = users.id
-        WHERE saved_posts.user_id = ? {block_clause}
+        WHERE saved_posts.user_id = ? AND posts.is_hidden = 0 {block_clause}
         ORDER BY saved_posts.id DESC
         LIMIT ? OFFSET ?
     ''', (user['id'], user['id'], user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
@@ -1770,10 +1788,12 @@ def post_comments(post_id):
     сверху вниз естественно."""
     conn = get_db()
     post = conn.execute(
-        'SELECT id, user_id, comments_enabled FROM posts WHERE id = ?',
+        'SELECT id, user_id, comments_enabled, is_hidden FROM posts WHERE id = ?',
         (post_id,),
     ).fetchone()
     if not post:
+        abort(404)
+    if post['is_hidden'] and not is_moderator(current_user()):
         abort(404)
 
     # Свёрнутое состояние: та же пилюля, что рендерится в ленте/на стене,
@@ -2122,11 +2142,14 @@ def post_viewer(post_id):
                 'Фото не найдено или было удалено.</div>')
     if is_blocked(conn, viewer_id, post['user_id']):
         abort(403)
+    if post['is_hidden'] and not is_moderator(current_user()):
+        return ('<div class="p-10 text-center text-white/80 bg-black/85 rounded-2xl">'
+                'Фото не найдено или было удалено.</div>')
 
     # Фотолента автора: только посты с картинкой, от новых к старым.
     ids = [r['id'] for r in conn.execute('''
         SELECT id FROM posts
-        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
         ORDER BY id DESC
     ''', (post['user_id'],)).fetchall()]
     idx = ids.index(post_id) if post_id in ids else 0
@@ -2171,7 +2194,7 @@ def photos_list(username):
         photos = conn.execute('''
             SELECT id, image_path, created_at
             FROM posts
-            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+            WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
             ORDER BY id DESC
         ''', (p_user['id'],)).fetchall()
 
@@ -2238,7 +2261,7 @@ def upload_photo(username):
             photos = conn.execute('''
                 SELECT id, image_path, created_at
                 FROM posts
-                WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+                WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
                 ORDER BY id DESC
             ''', (profile['id'],)).fetchall()
             word = plural_filter(len(photos), 'фотография', 'фотографии', 'фотографий')
@@ -2251,12 +2274,12 @@ def upload_photo(username):
 
         photos_count = conn.execute('''
             SELECT COUNT(*) FROM posts
-            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+            WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
         ''', (profile['id'],)).fetchone()[0]
         recent_photos = conn.execute('''
             SELECT id, image_path, created_at
             FROM posts
-            WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+            WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
             ORDER BY id DESC
             LIMIT 8
         ''', (profile['id'],)).fetchall()
@@ -3230,79 +3253,84 @@ def report():
 # и муты/баны — это follow-up по roadmap.md (SAFE-10/SAFE-06 hidden flag).
 # ---------------------------------------------------------------------------
 
+def _log_mod_action(conn, actor_id, action, target_type, target_id, details=''):
+    """Записывает действие модератора/админа в moderation_actions."""
+    conn.execute(
+        'INSERT INTO moderation_actions '
+        '(actor_id, action, target_type, target_id, details, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        (actor_id, action, target_type, target_id, details,
+         datetime.now().isoformat(timespec='seconds')),
+    )
+
 @app.route('/moderation')
 def moderation():
-    """Очередь жалоб для модератора: open первыми, потом dismissed/reviewed.
-
-    Список берётся ОДНИМ запросом с LEFT JOIN users дважды: reporter (кто
-    пожаловался) и author (на чей контент — владельца поста/коммента/профиля).
-    target_label — человекочитаемое описание объекта ('публикация #12 ...'
-    и т.п.), собирается в Python после fetchall: типов три, на SQL это
-    был бы громоздкий UNION. Пагинации пока нет — жалобы копятся медленно,
-    а закрытые висеть в очереди не должны (фильтр ?status=open вынесен
-    отдельной ссылкой сверху)."""
+    """Панель модерации: жалобы, журнал+скрытое, и команда (только для admin)."""
     user = current_user()
     if not is_moderator(user):
         abort(403)
 
     conn = get_db()
+    tab = request.args.get('tab', 'reports').strip()
+    if tab not in ('reports', 'log', 'team'):
+        tab = 'reports'
+    if tab == 'team' and not is_admin(user):
+        abort(403)
+
     status = request.args.get('status', 'open').strip()
     if status not in ('open', 'reviewed', 'dismissed', 'all'):
         status = 'open'
 
-    if status == 'all':
-        rows = conn.execute('''
-            SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
-                   r.created_at, r.resolved_by, r.resolved_at,
-                   reporter.username AS reporter_username,
-                   reporter.full_name AS reporter_full_name,
-                   author.username   AS author_username,
-                   author.full_name   AS author_full_name
-            FROM reports r
-            LEFT JOIN users reporter ON reporter.id = r.reporter_id
-            LEFT JOIN users author   ON author.id = r.target_id
-                              AND r.target_type = 'profile'
-            ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END,
-                     r.created_at DESC
-        ''').fetchall()
-    else:
-        rows = conn.execute('''
-            SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
-                   r.created_at, r.resolved_by, r.resolved_at,
-                   reporter.username AS reporter_username,
-                   reporter.full_name AS reporter_full_name,
-                   author.username   AS author_username,
-                   author.full_name   AS author_full_name
-            FROM reports r
-            LEFT JOIN users reporter ON reporter.id = r.reporter_id
-            LEFT JOIN users author   ON author.id = r.target_id
-                              AND r.target_type = 'profile'
-            WHERE r.status = ?
-            ORDER BY r.created_at DESC
-        ''', (status,)).fetchall()
-
-    # Дополняем каждую строку человекочитаемым описанием объекта жалобы.
-    # Для post/comment тянем превью содержимого; для profile author уже
-    # пришёл из JOIN выше. N+1 здесь оправдано: жалоб в очереди немного,
-    # а единый SELECT со всеми превью трёх таблиц был бы нечитаемым.
     reports = []
-    for r in rows:
-        target = _describe_report_target(conn, r['target_type'], r['target_id'])
-        reports.append({
-            'id': r['id'],
-            'target_type': r['target_type'],
-            'target_id': r['target_id'],
-            'reason': r['reason'],
-            'status': r['status'],
-            'created_at': r['created_at'],
-            'resolved_by': r['resolved_by'],
-            'resolved_at': r['resolved_at'],
-            'reporter_username': r['reporter_username'],
-            'reporter_full_name': r['reporter_full_name'],
-            'author_username': r['author_username'],
-            'author_full_name': r['author_full_name'],
-            'target_label': target,
-        })
+    if tab == 'reports':
+        if status == 'all':
+            rows = conn.execute('''
+                SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
+                       r.created_at, r.resolved_by, r.resolved_at,
+                       reporter.username AS reporter_username,
+                       reporter.full_name AS reporter_full_name,
+                       author.username   AS author_username,
+                       author.full_name   AS author_full_name
+                FROM reports r
+                LEFT JOIN users reporter ON reporter.id = r.reporter_id
+                LEFT JOIN users author   ON author.id = r.target_id
+                                  AND r.target_type = 'profile'
+                ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END,
+                         r.created_at DESC
+            ''').fetchall()
+        else:
+            rows = conn.execute('''
+                SELECT r.id, r.target_type, r.target_id, r.reason, r.status,
+                       r.created_at, r.resolved_by, r.resolved_at,
+                       reporter.username AS reporter_username,
+                       reporter.full_name AS reporter_full_name,
+                       author.username   AS author_username,
+                       author.full_name   AS author_full_name
+                FROM reports r
+                LEFT JOIN users reporter ON reporter.id = r.reporter_id
+                LEFT JOIN users author   ON author.id = r.target_id
+                                  AND r.target_type = 'profile'
+                WHERE r.status = ?
+                ORDER BY r.created_at DESC
+            ''', (status,)).fetchall()
+
+        for r in rows:
+            target = _describe_report_target(conn, r['target_type'], r['target_id'])
+            reports.append({
+                'id': r['id'],
+                'target_type': r['target_type'],
+                'target_id': r['target_id'],
+                'reason': r['reason'],
+                'status': r['status'],
+                'created_at': r['created_at'],
+                'resolved_by': r['resolved_by'],
+                'resolved_at': r['resolved_at'],
+                'reporter_username': r['reporter_username'],
+                'reporter_full_name': r['reporter_full_name'],
+                'author_username': r['author_username'],
+                'author_full_name': r['author_full_name'],
+                'target_label': target,
+            })
 
     counts = conn.execute('''
         SELECT
@@ -3313,8 +3341,51 @@ def moderation():
         FROM reports
     ''').fetchone()
 
+    actions_log = []
+    hidden_posts = []
+    hidden_comments = []
+    if tab == 'log':
+        actions_log = conn.execute('''
+            SELECT ma.*, u.username AS actor_username
+            FROM moderation_actions ma
+            LEFT JOIN users u ON u.id = ma.actor_id
+            ORDER BY ma.id DESC
+            LIMIT 100
+        ''').fetchall()
+        hidden_posts = conn.execute('''
+            SELECT p.id, p.content, p.created_at, u.username, u.full_name
+            FROM posts p
+            JOIN users u ON u.id = p.user_id
+            WHERE p.is_hidden = 1
+            ORDER BY p.id DESC
+        ''').fetchall()
+        hidden_comments = conn.execute('''
+            SELECT c.id, c.post_id, c.content, c.created_at, u.username, u.full_name
+            FROM comments c
+            JOIN users u ON u.id = c.user_id
+            WHERE c.is_hidden = 1
+            ORDER BY c.id DESC
+        ''').fetchall()
+
+    staff_users = []
+    if tab == 'team' and is_admin(user):
+        staff_users = conn.execute('''
+            SELECT id, username, full_name, role, created_at
+            FROM users
+            WHERE role IN ('admin', 'moderator')
+            ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, username ASC
+        ''').fetchall()
+
     return render_template(
-        'moderation.html', reports=reports, status=status, counts=counts,
+        'moderation.html',
+        tab=tab,
+        reports=reports,
+        status=status,
+        counts=counts,
+        actions_log=actions_log,
+        hidden_posts=hidden_posts,
+        hidden_comments=hidden_comments,
+        staff_users=staff_users,
     )
 
 
@@ -3366,26 +3437,19 @@ def _describe_report_target(conn, target_type, target_id):
 
 
 def _close_report(report_id, new_status):
-    """Общая логика resolve/dismiss: проверка прав, существования, статуса,
-    запись аудита. Возвращает (response_or_redirect, status_code).
-
-    new_status: 'reviewed' (resolve) или 'dismissed' (dismiss). Повторно
-    закрывать уже закрытую жалобу нельзя — это не undo (нужно явно поднять
-    её обратно в 'open', если такая механика понадобится, а пока — no-op)."""
+    """Общая логика resolve/dismiss + запись в журнал действий."""
     user = current_user()
     if not is_moderator(user):
         abort(403)
 
     conn = get_db()
     row = conn.execute(
-        'SELECT id, status FROM reports WHERE id = ?', (report_id,)
+        'SELECT id, status, target_type, target_id FROM reports WHERE id = ?',
+        (report_id,),
     ).fetchone()
     if not row:
         abort(404)
     if row['status'] != 'open':
-        # Уже закрыта — не падаем, но и не меняем. PRG обратно на панель
-        # с ?done=already-closed, чтобы UI показал, что действие осмысленно
-        # только для открытых жалоб.
         return redirect(url_for('moderation', done='already-closed'))
 
     conn.execute(
@@ -3394,24 +3458,110 @@ def _close_report(report_id, new_status):
         (new_status, user['id'],
          datetime.now().isoformat(timespec='seconds'), report_id),
     )
+    _log_mod_action(
+        conn, user['id'], f'report_{new_status}',
+        row['target_type'], row['target_id'], f'жалоба #{report_id}',
+    )
     conn.commit()
     return redirect(url_for('moderation', done='closed'))
 
 
 @app.route('/moderation/<int:report_id>/resolve', methods=['POST'])
 def moderation_resolve(report_id):
-    """Закрыть жалобу как обоснованную (status='reviewed'): модератор
-    принял меры (в v1 — просто фиксирует решение; скрытие контента —
-    follow-up SAFE-10/SAFE-06 hidden flag). CSRF — общий before_request."""
     return _close_report(report_id, 'reviewed')
 
 
 @app.route('/moderation/<int:report_id>/dismiss', methods=['POST'])
 def moderation_dismiss(report_id):
-    """Отклонить жалобу (status='dismissed'): нарушения нет, контент
-    остаётся. CSRF — общий before_request."""
     return _close_report(report_id, 'dismissed')
 
+
+@app.route('/moderation/<int:report_id>/hide', methods=['POST'])
+def moderation_hide(report_id):
+    """Скрыть объект жалобы (пост/комментарий) и закрыть открытые жалобы на него."""
+    user = current_user()
+    if not is_moderator(user):
+        abort(403)
+
+    conn = get_db()
+    row = conn.execute(
+        'SELECT id, status, target_type, target_id, reason FROM reports WHERE id = ?',
+        (report_id,),
+    ).fetchone()
+    if not row:
+        abort(404)
+    if row['target_type'] not in ('post', 'comment'):
+        abort(400)
+
+    table = 'posts' if row['target_type'] == 'post' else 'comments'
+    conn.execute(
+        f'UPDATE {table} SET is_hidden = 1 WHERE id = ?', (row['target_id'],)
+    )
+    now = datetime.now().isoformat(timespec='seconds')
+    conn.execute(
+        "UPDATE reports SET status = 'reviewed', resolved_by = ?, resolved_at = ? "
+        "WHERE target_type = ? AND target_id = ? AND status = 'open'",
+        (user['id'], now, row['target_type'], row['target_id']),
+    )
+    _log_mod_action(
+        conn, user['id'], f"hide_{row['target_type']}",
+        row['target_type'], row['target_id'],
+        f"по жалобе #{report_id} ({row['reason']})",
+    )
+    conn.commit()
+    return redirect(url_for('moderation', done='hidden'))
+
+
+@app.route('/moderation/content/<target_type>/<int:target_id>/unhide', methods=['POST'])
+def moderation_unhide(target_type, target_id):
+    """Восстановить ранее скрытый пост или комментарий."""
+    user = current_user()
+    if not is_moderator(user):
+        abort(403)
+    if target_type not in ('post', 'comment'):
+        abort(400)
+
+    conn = get_db()
+    table = 'posts' if target_type == 'post' else 'comments'
+    cur = conn.execute(
+        f'UPDATE {table} SET is_hidden = 0 WHERE id = ?', (target_id,)
+    )
+    if cur.rowcount == 0:
+        abort(404)
+
+    _log_mod_action(conn, user['id'], f'unhide_{target_type}', target_type, target_id)
+    conn.commit()
+    return redirect(url_for('moderation', tab='log', done='unhidden'))
+
+
+@app.route('/moderation/roles', methods=['POST'])
+def moderation_roles():
+    """Назначение/снятие роли moderator (только root-admin)."""
+    user = current_user()
+    if not is_admin(user):
+        abort(403)
+
+    username = request.form.get('username', '').strip().lower().lstrip('@')
+    role = request.form.get('role', '').strip()
+    if role not in ('user', 'moderator'):
+        abort(400)
+
+    conn = get_db()
+    target = conn.execute(
+        'SELECT id, username, role FROM users WHERE username = ?', (username,)
+    ).fetchone()
+    if not target:
+        return redirect(url_for('moderation', tab='team', done='not-found'))
+    if target['id'] == user['id'] or target['role'] == 'admin':
+        return redirect(url_for('moderation', tab='team', done='protected'))
+
+    conn.execute('UPDATE users SET role = ? WHERE id = ?', (role, target['id']))
+    _log_mod_action(
+        conn, user['id'], 'set_role', 'profile', target['id'],
+        f"@{target['username']}: {target['role']} -> {role}",
+    )
+    conn.commit()
+    return redirect(url_for('moderation', tab='team', done='role-updated'))
 
 @app.route('/profile/<username>')
 def profile(username):
@@ -3427,7 +3577,7 @@ def profile(username):
         abort(404)
 
     total = conn.execute(
-        'SELECT COUNT(*) FROM posts WHERE user_id = ? AND in_feed = 1',
+        'SELECT COUNT(*) FROM posts WHERE user_id = ? AND in_feed = 1 AND is_hidden = 0',
         (user['id'],)
     ).fetchone()[0]
     total_pages = max(1, (total + POSTS_PER_PAGE - 1) // POSTS_PER_PAGE)
@@ -3458,7 +3608,7 @@ def profile(username):
                    ) AS saved
             FROM posts
             JOIN users ON posts.user_id = users.id
-            WHERE posts.user_id = ? AND posts.in_feed = 1
+            WHERE posts.user_id = ? AND posts.in_feed = 1 AND posts.is_hidden = 0
             ORDER BY (posts.id = ?) DESC, posts.id DESC
             LIMIT ? OFFSET ?
         ''', (viewer_id, viewer_id, user['id'], user['pinned_post_id'] or 0, POSTS_PER_PAGE, (page - 1) * POSTS_PER_PAGE)).fetchall()
@@ -3489,13 +3639,13 @@ def profile(username):
     # а не только эти 8, поэтому превью больше делать не нужно.
     photos_count = conn.execute('''
         SELECT COUNT(*) FROM posts
-        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
     ''', (user['id'],)).fetchone()[0]
 
     recent_photos = conn.execute('''
         SELECT id, image_path, created_at
         FROM posts
-        WHERE user_id = ? AND image_path IS NOT NULL AND image_path != ''
+        WHERE user_id = ? AND is_hidden = 0 AND image_path IS NOT NULL AND image_path != ''
         ORDER BY id DESC
         LIMIT 8
     ''', (user['id'],)).fetchall()
@@ -3574,6 +3724,8 @@ def post_detail(post_id):
     # закрываем этот путь. is_blocked проверяет оба направления.
     if is_blocked(conn, viewer_id, post['user_id']):
         abort(403)
+    if post['is_hidden'] and not is_moderator(current_user()):
+        abort(404)
     reactions_map = _fetch_reactions_map(conn, 'post', [post['id']], viewer_id)
     polls_map = _fetch_polls_map(conn, [post['id']], viewer_id)
     return render_template(
@@ -4011,6 +4163,59 @@ def login():
 
     return render_template('login.html')
 
+def _issue_staff_token(conn, user_id, ttl_seconds=60):
+    """Создаёт одноразовый токен входа в панель (в БД пишется только sha256)."""
+    raw = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    now = datetime.now()
+    expires = (now + timedelta(seconds=ttl_seconds)).isoformat(timespec='seconds')
+    conn.execute(
+        'INSERT INTO staff_tokens (token_hash, user_id, expires_at, created_at) '
+        'VALUES (?, ?, ?, ?)',
+        (token_hash, user_id, expires, now.isoformat(timespec='seconds')),
+    )
+    return raw
+
+
+@app.route('/staff')
+def staff_login():
+    """Скрытый вход для персонала строго по одноразовому CLI-токену (?t=...).
+
+    Браузерной формы входа нет вообще — без валидного, непросроченного и
+    неиспользованного токена всегда отдаётся 404."""
+    raw = request.args.get('t', '').strip()
+    if not raw:
+        abort(404)
+
+    token_hash = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    conn = get_db()
+    row = conn.execute(
+        'SELECT id, user_id, expires_at, used_at FROM staff_tokens '
+        'WHERE token_hash = ?',
+        (token_hash,),
+    ).fetchone()
+    now_iso = datetime.now().isoformat(timespec='seconds')
+    if not row or row['used_at'] is not None or row['expires_at'] <= now_iso:
+        abort(404)
+
+    user = conn.execute(
+        'SELECT * FROM users WHERE id = ?', (row['user_id'],)
+    ).fetchone()
+    if not user or not is_moderator(user):
+        abort(404)
+
+    cur = conn.execute(
+        'UPDATE staff_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL',
+        (now_iso, row['id']),
+    )
+    conn.commit()
+    if cur.rowcount != 1:
+        abort(404)
+
+    session.clear()
+    session['user_id'] = user['id']
+    session['session_version'] = int(user['session_version'] or 0) if 'session_version' in user.keys() else 0
+    return redirect(url_for('moderation'))
 
 @app.route('/logout', methods=['POST'])
 def logout():
@@ -4019,15 +4224,78 @@ def logout():
     return redirect(url_for('feed'))
 
 
+def _prepare_cli_staff_url(target_username, require_admin, port):
+    """Проверяет пароль в терминале и возвращает одноразовую ссылку /staff?t=..."""
+    conn = connect_db()
+    user = conn.execute(
+        'SELECT * FROM users WHERE username = ?', (target_username,)
+    ).fetchone()
+    if not user or not user['password_hash']:
+        conn.close()
+        print(f'Аккаунт @{target_username} не найден или не имеет пароля.', file=sys.stderr)
+        sys.exit(1)
+
+    allowed = is_admin(user) if require_admin else is_moderator(user)
+    if not allowed:
+        conn.close()
+        print(f'У @{target_username} недостаточно прав.', file=sys.stderr)
+        sys.exit(1)
+
+    password = getpass.getpass(f'Пароль для @{target_username}: ')
+    if not check_password_hash(user['password_hash'], password):
+        conn.close()
+        print('Неверный пароль.', file=sys.stderr)
+        sys.exit(1)
+
+    raw_token = _issue_staff_token(conn, user['id'], ttl_seconds=60)
+    conn.commit()
+    conn.close()
+    return f'http://127.0.0.1:{port}/staff?t={raw_token}'
+
+
+def _port_is_open(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(('127.0.0.1', port)) == 0
+
+
 if __name__ == '__main__':
-    # Применяем все pending-миграции перед стартом сервера.
-    # Если миграций нет — run() просто вернётся сразу.
-    run_migrations()
-    # Настраиваем логирование (stdout + rotating-файл) здесь, а не при
-    # импорте — иначе pytest получал бы пустой vibenet.log в репо.
-    # Для прода wsgi-точка входа вызывает logging_config.setup_logging(app) сама.
+    parser = argparse.ArgumentParser(description='Запуск VibeNet')
+    parser.add_argument('--port', type=int, default=5000)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--admin', action='store_true',
+                       help='войти как admin и открыть модерацию в браузере')
+    group.add_argument('--moderator', nargs='?', const='', default=None,
+                       metavar='USERNAME',
+                       help='войти как модератор и открыть модерацию в браузере')
+    args, _ = parser.parse_known_args()
+
+    # При FLASK_DEBUG=1 Werkzeug запускает reloader и форкает дочерний процесс:
+    # спрашиваем пароль и открываем вкладку только в основном процессе один раз.
+    staff_url = None
+    if os.environ.get('WERKZEUG_RUN_MAIN') != 'true':
+        run_migrations()
+        if args.admin or args.moderator is not None:
+            if args.admin:
+                uname = 'admin'
+                req_admin = True
+            else:
+                uname = (args.moderator or '').strip().lower()
+                if not uname:
+                    uname = input('Никнейм модератора: ').strip().lower()
+                req_admin = False
+            staff_url = _prepare_cli_staff_url(uname, req_admin, args.port)
+            if _port_is_open(args.port):
+                print('Сервер уже запущен — открываю панель в браузере...')
+                webbrowser.open(staff_url)
+                sys.exit(0)
+    else:
+        run_migrations()
+
     setup_logging(app)
-    # debug=True включает интерактивный Werkzeug-дебаггер — в проде это RCE
-    # (PIN выводим из машины). Поэтому по умолчанию debug=False, и включается
-    # только явно через FLASK_DEBUG=1 (dev). Для прода — gunicorn/WSGI.
-    app.run(debug=os.environ.get('FLASK_DEBUG') == '1', port=5000)
+    if staff_url:
+        timer = threading.Timer(1.0, webbrowser.open, args=[staff_url])
+        timer.daemon = True
+        timer.start()
+
+    app.run(debug=os.environ.get('FLASK_DEBUG') == '1', port=args.port)
