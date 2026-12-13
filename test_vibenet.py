@@ -3261,7 +3261,7 @@ def test_message_read_receipts_and_sig_polling(client):
     assert 'aria-label="Отправлено"' in html_before
     assert 'aria-label="Прочитано"' not in html_before
 
-    m_before = re.search(r'sig=(\d+-\d+-\d+)', html_before)
+    m_before = re.search(r'sig=([0-9-]+)', html_before)
     assert m_before is not None
     sig_before = m_before.group(1)
 
@@ -3288,7 +3288,7 @@ def test_message_read_receipts_and_sig_polling(client):
     assert 'aria-label="Прочитано"' in html_after
     assert 'aria-label="Отправлено"' not in html_after
 
-    m_after = re.search(r'sig=(\d+-\d+-\d+)', html_after)
+    m_after = re.search(r'sig=([0-9-]+)', html_after)
     assert m_after is not None
     sig_after = m_after.group(1)
     assert sig_after != sig_before
@@ -3299,3 +3299,119 @@ def test_message_read_receipts_and_sig_polling(client):
     # И в списке диалогов у Марии теперь «Прочитано»
     inbox_after = client.get('/messages').get_data(as_text=True)
     assert 'aria-label="Прочитано"' in inbox_after
+
+def test_post_reactions_toggle_switch_and_users_list(client):
+    """REACT-01 / REACT-02: постановка, переключение, снятие реакций на посте,
+    список поставивших, проверка валидации и блокировок."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+
+    # Ставим 🔥 на пост 1 (Ивана)
+    resp = client.post('/react/post/1', data={
+        'emoji': '🔥', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert '🔥' in html
+    assert 'Кто оценил · 1' in html
+
+    # Переключаем с 🔥 на 👍 — общая сумма остаётся 1 (одна реакция на юзера)
+    resp = client.post('/react/post/1', data={
+        'emoji': '👍', 'csrf_token': token,
+    })
+    html = resp.get_data(as_text=True)
+    assert '👍' in html
+    assert '🔥' not in html
+    assert 'Кто оценил · 1' in html
+
+    # Список пользователей, поставивших реакцию
+    users_html = client.get('/react/post/1/users').get_data(as_text=True)
+    assert 'Мария Сидорова' in users_html
+    assert '@maria' in users_html
+
+    # Повторный клик по 👍 снимает реакцию
+    resp = client.post('/react/post/1', data={
+        'emoji': '👍', 'csrf_token': token,
+    })
+    assert 'Кто оценил' not in resp.get_data(as_text=True)
+
+    # Неизвестный эмодзи -> 400
+    assert client.post('/react/post/1', data={
+        'emoji': '💩', 'csrf_token': token,
+    }).status_code == 400
+
+    # После блокировки Иваном Мария не может реагировать и смотреть список (403)
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token})
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    assert client.post('/react/post/1', data={
+        'emoji': '❤️', 'csrf_token': token,
+    }).status_code == 403
+    assert client.get('/react/post/1/users').status_code == 403
+
+
+def test_message_reactions_permissions_and_sig_polling(client):
+    """REACT-04 / MSG-09: реакции на сообщения, защита от третьего лица (403),
+    живое обновление через thread_sig и очистка при удалении сообщения."""
+    import re
+
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={
+        'content': 'Оцени идею', 'csrf_token': token,
+    })
+
+    conn = db.connect_db()
+    msg_id = conn.execute(
+        'SELECT id FROM messages ORDER BY id DESC LIMIT 1'
+    ).fetchone()['id']
+    conn.close()
+
+    # Алексей (посторонний) не может ставить реакцию или смотреть её (403)
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.post(f'/react/message/{msg_id}', data={
+        'emoji': '😂', 'csrf_token': token,
+    }).status_code == 403
+    assert client.get(f'/react/message/{msg_id}/users').status_code == 403
+
+    # Иван открывает чат и запоминает sig до реакции
+    login(client, 'ivan', 'ivan123')
+    ivan_html = client.get('/messages/maria').get_data(as_text=True)
+    sig_before = re.search(r'sig=([0-9-]+)', ivan_html).group(1)
+    assert client.get(f'/messages/maria?partial=1&sig={sig_before}').status_code == 204
+
+    # Мария ставит 👍 на своё сообщение
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    resp = client.post(f'/react/message/{msg_id}', data={
+        'emoji': '👍', 'csrf_token': token,
+    })
+    assert resp.status_code == 200
+    assert '👍' in resp.get_data(as_text=True)
+
+    # Поллинг Ивана со старым sig ловит изменение (200) и показывает 👍
+    login(client, 'ivan', 'ivan123')
+    poll = client.get(f'/messages/maria?partial=1&sig={sig_before}')
+    assert poll.status_code == 200
+    poll_html = poll.get_data(as_text=True)
+    assert '👍' in poll_html
+
+    sig_after = re.search(r'sig=([0-9-]+)', poll_html).group(1)
+    assert sig_after != sig_before
+    assert client.get(f'/messages/maria?partial=1&sig={sig_after}').status_code == 204
+
+    # Удаление сообщения очищает и реакции на него
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post(f'/messages/delete/{msg_id}', data={'csrf_token': token})
+    conn = db.connect_db()
+    left = conn.execute(
+        "SELECT COUNT(*) FROM reactions WHERE target_type='message' AND target_id=?",
+        (msg_id,),
+    ).fetchone()[0]
+    conn.close()
+    assert left == 0

@@ -74,6 +74,11 @@
                 </div>
             </div>
         </div>
+        <div class="mt-1 flex {% if mine %}justify-end{% else %}justify-start{% endif %}">
+            {% with target_type='message', target_id=m.id, rx=(msg_reactions or {}).get(m.id, {'total': 0, 'user_emoji': None, 'counts': []}), compact=true, align_right=mine %}
+            {% include '_reactions_bar.html' %}
+            {% endwith %}
+        </div>
     </div>
 
     {# Из-за flex-col-reverse лента строится снизу вверх: плашка дня ставится ПОСЛЕ

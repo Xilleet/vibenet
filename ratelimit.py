@@ -63,6 +63,7 @@ ENDPOINT_GROUPS = {
     'create_post': 'write',
     'post_comments': 'write',
     'toggle_like': 'write',
+    'react_toggle': 'write',
     'upload_avatar': 'write',
     'upload_cover': 'write',
     'friend_toggle': 'write',

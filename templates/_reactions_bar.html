@@ -1,0 +1,62 @@
+<div id="reactions-{{ target_type }}-{{ target_id }}" class="htmx-fade flex flex-wrap items-center gap-1.5">
+    {# Уже поставленные реакции: клик по любой снимает свою или переключает #}
+    {% for item in rx.counts %}
+    {% set names = item.users | map(attribute='full_name') | join(', ') %}
+    {% if current_user %}
+    <button type="button"
+            title="{{ names }}"
+            hx-post="{{ url_for('react_toggle', target_type=target_type, target_id=target_id) }}"
+            hx-target="#reactions-{{ target_type }}-{{ target_id }}"
+            hx-swap="outerHTML settle:100ms"
+            hx-vals='{"csrf_token": "{{ csrf_token() }}", "emoji": "{{ item.emoji }}"}'
+            class="inline-flex items-center gap-1 rounded-full border transition
+                   {% if compact %}px-2 py-0.5 text-[11px]{% else %}px-2.5 py-1 text-xs{% endif %}
+                   {% if item.active %}border-[#0077FF]/45 bg-[#0077FF]/10 text-[#0077FF] font-semibold{% else %}border-gray-200 bg-white text-gray-600 hover:border-gray-300{% endif %}">
+        <span class="inline-block {% if just_reacted and item.active %}heart-pop{% endif %}">{{ item.emoji }}</span>
+        <span>{{ item.count }}</span>
+    </button>
+    {% else %}
+    <span title="{{ names }}"
+          class="inline-flex items-center gap-1 rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-500">
+        <span>{{ item.emoji }}</span>
+        <span>{{ item.count }}</span>
+    </span>
+    {% endif %}
+    {% endfor %}
+
+    {# Кнопка-пикер для выбора новой реакции (на <details>, без своего JS) #}
+    {% if current_user %}
+    <details class="relative inline-block">
+        <summary class="list-none cursor-pointer select-none inline-flex items-center gap-1 rounded-full border border-gray-200 hover:border-gray-300 text-gray-500 transition
+                        {% if compact %}px-2 py-0.5 text-[11px]{% else %}px-2.5 py-1 text-xs{% endif %}"
+                 title="Выбрать реакцию">
+            <span>{% if rx.total == 0 and not compact %}♡ Реакция{% else %}+{% endif %}</span>
+        </summary>
+        <div class="absolute bottom-full {% if align_right %}right-0{% else %}left-0{% endif %} mb-1.5 z-30 flex items-center gap-1 bg-white border border-gray-200 rounded-full shadow-lg px-2 py-1">
+            {% for emoji in reaction_emojis %}
+            <button type="button"
+                    hx-post="{{ url_for('react_toggle', target_type=target_type, target_id=target_id) }}"
+                    hx-target="#reactions-{{ target_type }}-{{ target_id }}"
+                    hx-swap="outerHTML settle:100ms"
+                    hx-vals='{"csrf_token": "{{ csrf_token() }}", "emoji": "{{ emoji }}"}'
+                    class="w-7 h-7 rounded-full flex items-center justify-center text-base hover:bg-gray-100 hover:scale-110 transition
+                           {% if rx.user_emoji == emoji %}bg-[#0077FF]/10 ring-1 ring-[#0077FF]/40{% endif %}">
+                {{ emoji }}
+            </button>
+            {% endfor %}
+        </div>
+    </details>
+    {% endif %}
+
+    {# Ссылка на список поставивших (REACT-02) — открывается в общей модалке #}
+    {% if rx.total > 0 and not compact %}
+    <button type="button"
+            hx-get="{{ url_for('react_users', target_type=target_type, target_id=target_id) }}"
+            hx-target="#global-viewer-content"
+            hx-swap="innerHTML"
+            hx-on::after-request="if(event.detail.successful) document.getElementById('global-viewer').showModal()"
+            class="text-[11px] text-gray-400 hover:text-[#0077FF] transition ml-0.5">
+        Кто оценил · {{ rx.total }}
+    </button>
+    {% endif %}
+</div>

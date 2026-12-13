@@ -52,7 +52,9 @@
 
     <footer class="mt-3 pt-3 border-t border-gray-100">
         <div class="flex flex-wrap items-center gap-2">
-         {% include '_like_button.html' %}
+         {% with target_type='post', target_id=post.id, rx=(reactions_map or {}).get(post.id, {'total': 0, 'user_emoji': None, 'counts': []}), compact=false %}
+         {% include '_reactions_bar.html' %}
+         {% endwith %}
          {% include '_save_button.html' %}
          {% if current_user and current_user['id'] != post.user_id %}
          <a href="{{ url_for('report', type='post', id=post.id) }}"

@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import time
+import zlib
 from datetime import datetime
 
 from flask import (
@@ -139,6 +140,9 @@ POSTS_PER_PAGE = 10
 # честному пользователю хватит атрибута, а сервер проверяет ещё раз:
 # атрибуты подделываются запросом на раз.
 COMMENTS_MAX_LEN = 2000
+
+# Пул реакций для постов и сообщений мессенджера.
+REACTION_EMOJIS = ('❤️', '😂', '🔥', '😮', '😢', '👍')
 
 # Аватарки: разрешённые расширения, потолок размера и сторона итогового
 # квадрата. Расширение — только первый рубеж (его подделывают запросом
@@ -427,6 +431,7 @@ def inject_current_user():
         'is_moderator': mod,
         'is_admin': is_admin(user),
         'pending_reports': pending_reports,
+        'reaction_emojis': REACTION_EMOJIS,
     }
 
 
@@ -860,8 +865,12 @@ def feed():
         LIMIT ? OFFSET ?
     ''', (viewer_id, viewer_id, *filter_params, POSTS_PER_PAGE, offset)).fetchall()
 
+    reactions_map = _fetch_reactions_map(
+        conn, 'post', [p['id'] for p in posts], viewer_id
+    )
     return render_template(
-        'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab
+        'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab,
+        reactions_map=reactions_map,
     )
 
 def _avatar_classes_for_shape(shape):
@@ -1028,6 +1037,10 @@ def delete_post(post_id):
     # В likes и comments нет ON DELETE CASCADE, а PRAGMA foreign_keys = ON включён —
     # поэтому дочерние записи сносим явно до удаления самого поста.
     conn.execute('DELETE FROM likes WHERE post_id = ?', (post_id,))
+    conn.execute(
+        "DELETE FROM reactions WHERE target_type = 'post' AND target_id = ?",
+        (post_id,),
+    )
     conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
     conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
@@ -1134,7 +1147,14 @@ def search():
             LIMIT 30
         ''', (viewer_id, viewer_id, pattern, viewer_id, viewer_id)).fetchall()
 
-    return render_template('search.html', q=q, users=users, posts=posts)
+    viewer_id = current_user()['id'] if current_user() else 0
+    reactions_map = (
+        _fetch_reactions_map(get_db(), 'post', [p['id'] for p in posts], viewer_id)
+        if posts else {}
+    )
+    return render_template(
+        'search.html', q=q, users=users, posts=posts, reactions_map=reactions_map,
+    )
 
 
 @app.route('/search/quick')
@@ -1183,18 +1203,96 @@ def search_quick():
 # Лайки
 # ---------------------------------------------------------------------------
 
+def _fetch_reactions_map(conn, target_type, target_ids, viewer_id):
+    """Одним SQL-запросом собирает сводку реакций для списка постов/сообщений.
+
+    Возвращает dict[target_id] -> {
+        'total': int,
+        'user_emoji': str | None,
+        'counts': [{'emoji': str, 'count': int, 'active': bool, 'users': [...]}],
+    }."""
+    ids = list(dict.fromkeys(target_ids))
+    if not ids:
+        return {}
+
+    placeholders = ','.join('?' * len(ids))
+    rows = conn.execute(f'''
+        SELECT r.target_id, r.emoji, r.user_id, u.username, u.full_name
+        FROM reactions r
+        JOIN users u ON u.id = r.user_id
+        WHERE r.target_type = ? AND r.target_id IN ({placeholders})
+        ORDER BY r.id ASC
+    ''', (target_type, *ids)).fetchall()
+
+    grouped = {tid: {} for tid in ids}
+    user_choice = {}
+    for row in rows:
+        tid = row['target_id']
+        emoji = row['emoji']
+        grouped[tid].setdefault(emoji, []).append({
+            'id': row['user_id'],
+            'username': row['username'],
+            'full_name': row['full_name'],
+        })
+        if viewer_id and row['user_id'] == viewer_id:
+            user_choice[tid] = emoji
+
+    result = {}
+    for tid in ids:
+        by_emoji = grouped[tid]
+        counts = []
+        total = 0
+        # Сортируем в фиксированном порядке REACTION_EMOJIS, чтобы кнопки не прыгали
+        for emoji in REACTION_EMOJIS:
+            users_list = by_emoji.get(emoji)
+            if not users_list:
+                continue
+            total += len(users_list)
+            counts.append({
+                'emoji': emoji,
+                'count': len(users_list),
+                'active': user_choice.get(tid) == emoji,
+                'users': users_list,
+            })
+        result[tid] = {
+            'total': total,
+            'user_emoji': user_choice.get(tid),
+            'counts': counts,
+        }
+    return result
+
+
+def _toggle_reaction(conn, user_id, target_type, target_id, emoji):
+    """Ставит, переключает или снимает реакцию. Возвращает True, если реакция активна."""
+    existing = conn.execute(
+        'SELECT id, emoji FROM reactions '
+        'WHERE user_id = ? AND target_type = ? AND target_id = ?',
+        (user_id, target_type, target_id),
+    ).fetchone()
+
+    now = datetime.now().isoformat(timespec='seconds')
+    if existing and existing['emoji'] == emoji:
+        conn.execute('DELETE FROM reactions WHERE id = ?', (existing['id'],))
+        return False
+    if existing:
+        conn.execute(
+            'UPDATE reactions SET emoji = ?, created_at = ? WHERE id = ?',
+            (emoji, now, existing['id']),
+        )
+        return True
+
+    conn.execute(
+        'INSERT INTO reactions (user_id, target_type, target_id, emoji, created_at) '
+        'VALUES (?, ?, ?, ?, ?)',
+        (user_id, target_type, target_id, emoji, now),
+    )
+    return True
+
 @app.route('/post/<int:post_id>/like', methods=['POST'])
 def toggle_like(post_id):
-    """Переключатель лайка: был — снимает, не было — ставит.
-
-    Вызывается HTMX-кнопкой из _like_button.html: hx-post бьёт сюда,
-    hx-target="#like-<id>" + hx-swap="outerHTML" заменяют кнопку на
-    свежий фрагмент — страница не перезагружается. Ответ — тот же partial
-    с обновлёнными like_count и liked."""
+    """Совместимость со старым URL лайка: ставит/снимает ❤️ через таблицу reactions."""
     user = current_user()
     if not user:
-        # Анониму кнопка в шаблоне не показывается (ссылка на /login),
-        # но и прямой запрос не должен падать:
         return redirect(url_for('login'))
 
     conn = get_db()
@@ -1206,38 +1304,99 @@ def toggle_like(post_id):
     if is_blocked(conn, user['id'], post['user_id']):
         abort(403)
 
-    already_liked = conn.execute(
-        'SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?',
-        (post_id, user['id'])
-    ).fetchone()
-
-    if already_liked:
-        conn.execute(
-            'DELETE FROM likes WHERE post_id = ? AND user_id = ?',
-            (post_id, user['id'])
-        )
-    else:
-        conn.execute(
-            'INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)',
-            (user['id'], post_id,
-             datetime.now().isoformat(timespec='seconds'))
-        )
+    active = _toggle_reaction(conn, user['id'], 'post', post_id, '❤️')
+    if active:
         _notify(conn, post['user_id'], user['id'], 'like', post_id)
     conn.commit()
 
-    # Свежее состояние для фрагмента — одним запросом.
-    row = conn.execute('''
-        SELECT posts.id,
-               (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) AS like_count,
-               EXISTS (
-                   SELECT 1 FROM likes
-                   WHERE likes.post_id = posts.id AND likes.user_id = ?
-               ) AS liked
-        FROM posts WHERE posts.id = ?
-    ''', (user['id'], post_id)).fetchone()
-
+    rx = _fetch_reactions_map(conn, 'post', [post_id], user['id'])[post_id]
     return render_template(
-        '_like_button.html', post=row, just_liked=not already_liked
+        '_reactions_bar.html',
+        target_type='post', target_id=post_id, rx=rx, just_reacted=active,
+    )
+
+
+@app.route('/react/<target_type>/<int:target_id>', methods=['POST'])
+def react_toggle(target_type, target_id):
+    """Единый роут постановки/переключения/снятия реакции (посты и сообщения)."""
+    if target_type not in ('post', 'message'):
+        abort(404)
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    emoji = request.form.get('emoji', '').strip()
+    if emoji not in REACTION_EMOJIS:
+        abort(400)
+
+    conn = get_db()
+    if target_type == 'post':
+        post = conn.execute(
+            'SELECT id, user_id FROM posts WHERE id = ?', (target_id,)
+        ).fetchone()
+        if not post:
+            abort(404)
+        if is_blocked(conn, user['id'], post['user_id']):
+            abort(403)
+        active = _toggle_reaction(conn, user['id'], 'post', target_id, emoji)
+        if active:
+            _notify(conn, post['user_id'], user['id'], 'like', target_id)
+    else:
+        msg = conn.execute(
+            'SELECT id, sender_id, receiver_id FROM messages WHERE id = ?',
+            (target_id,),
+        ).fetchone()
+        if not msg:
+            abort(404)
+        if user['id'] not in (msg['sender_id'], msg['receiver_id']):
+            abort(403)
+        if is_blocked(conn, msg['sender_id'], msg['receiver_id']):
+            abort(403)
+        active = _toggle_reaction(conn, user['id'], 'message', target_id, emoji)
+
+    conn.commit()
+    rx = _fetch_reactions_map(conn, target_type, [target_id], user['id'])[target_id]
+    align_right = (
+        target_type == 'message' and msg['sender_id'] == user['id']
+    )
+    return render_template(
+        '_reactions_bar.html',
+        target_type=target_type, target_id=target_id, rx=rx,
+        just_reacted=active, compact=(target_type == 'message'),
+        align_right=align_right,
+    )
+
+
+@app.route('/react/<target_type>/<int:target_id>/users')
+def react_users(target_type, target_id):
+    """Список пользователей, поставивших реакции на пост или сообщение (HTMX -> модалка)."""
+    if target_type not in ('post', 'message'):
+        abort(404)
+    user = current_user()
+    viewer_id = user['id'] if user else 0
+
+    conn = get_db()
+    if target_type == 'post':
+        post = conn.execute(
+            'SELECT id, user_id FROM posts WHERE id = ?', (target_id,)
+        ).fetchone()
+        if not post:
+            abort(404)
+        if is_blocked(conn, viewer_id, post['user_id']):
+            abort(403)
+    else:
+        msg = conn.execute(
+            'SELECT id, sender_id, receiver_id FROM messages WHERE id = ?',
+            (target_id,),
+        ).fetchone()
+        if not msg:
+            abort(404)
+        if viewer_id not in (msg['sender_id'], msg['receiver_id']):
+            abort(403)
+
+    rx = _fetch_reactions_map(conn, target_type, [target_id], viewer_id)[target_id]
+    return render_template(
+        '_reactions_users.html', target_type=target_type, target_id=target_id, rx=rx,
     )
 
 @app.route('/post/<int:post_id>/save', methods=['POST'])
@@ -1338,9 +1497,12 @@ def saved_posts_list():
         LIMIT ? OFFSET ?
     ''', (user['id'], user['id'], user['id'], user['id'], POSTS_PER_PAGE, offset)).fetchall()
 
+    reactions_map = _fetch_reactions_map(
+        conn, 'post', [p['id'] for p in posts], user['id']
+    )
     return render_template(
         'saved.html', posts=posts, page=page, total_pages=total_pages,
-        total=total, on_saved_page=True,
+        total=total, on_saved_page=True, reactions_map=reactions_map,
     )
 
 # ---------------------------------------------------------------------------
@@ -1911,6 +2073,10 @@ def delete_photo(post_id):
     else:
         # Пост — только фото: удаляем целиком, как delete_post (FK!).
         conn.execute('DELETE FROM likes WHERE post_id = ?', (post_id,))
+        conn.execute(
+        "DELETE FROM reactions WHERE target_type = 'post' AND target_id = ?",
+        (post_id,),
+        )
         conn.execute('DELETE FROM comments WHERE post_id = ?', (post_id,))
         conn.execute('DELETE FROM notifications WHERE post_id = ?', (post_id,))
         conn.execute('DELETE FROM saved_posts WHERE post_id = ?', (post_id,))
@@ -3097,6 +3263,10 @@ def profile(username):
         LIMIT 8
     ''', (user['id'],)).fetchall()
 
+    reactions_map = _fetch_reactions_map(
+            conn, 'post', [p['id'] for p in posts], viewer_id
+        )
+
     return render_template(
         'profile.html', user=user, posts=posts,
         page=page, total_pages=total_pages,
@@ -3110,7 +3280,9 @@ def profile(username):
         am_blocking=am_blocking,
         is_blocking_me=is_blocking_me,
         am_muting=am_muting,
+        reactions_map=reactions_map,
     )
+    
 
 # ---------------------------------------------------------------------------
 # Уведомления и страница одного поста
@@ -3163,7 +3335,8 @@ def post_detail(post_id):
     # закрываем этот путь. is_blocked проверяет оба направления.
     if is_blocked(conn, viewer_id, post['user_id']):
         abort(403)
-    return render_template('post_detail.html', post=post)
+    reactions_map = _fetch_reactions_map(conn, 'post', [post['id']], viewer_id)
+    return render_template('post_detail.html', post=post, reactions_map=reactions_map)
 
 
 @app.route('/notifications')
@@ -3240,7 +3413,7 @@ def _get_thread(conn, user_id, partner_id):
 
 @app.template_filter('thread_sig')
 def _thread_sig(thread):
-    """Единая сигнатура диалога (len-latest_id-read_count) для chat() и _messages_thread.html.
+    """Единая сигнатура диалога (len-latest_id-read_count-rx_sig) для chat() и _messages_thread.html.
 
     ВАЖНО: не дублировать расчёт в Jinja (например через selectattr на sqlite3.Row)!
     Если шаблон и Python посчитают разную строку sig, поллинг будет каждый раз
@@ -3249,7 +3422,20 @@ def _thread_sig(thread):
     добавляются строго здесь — оба места сразу получат одинаковое значение."""
     latest_id = thread[0]['id'] if thread else 0
     read_count = sum(1 for m in thread if m['is_read'])
-    return f'{len(thread)}-{latest_id}-{read_count}'
+    rx_sig = 0
+    if thread:
+        ids = [m['id'] for m in thread]
+        placeholders = ','.join('?' * len(ids))
+        rows = get_db().execute(
+            f"SELECT target_id, emoji FROM reactions "
+            f"WHERE target_type = 'message' AND target_id IN ({placeholders}) "
+            f"ORDER BY id ASC",
+            ids,
+        ).fetchall()
+        if rows:
+            blob = '|'.join(f'{r[0]}:{r[1]}' for r in rows)
+            rx_sig = zlib.crc32(blob.encode('utf-8'))
+    return f'{len(thread)}-{latest_id}-{read_count}-{rx_sig}'
 
 
 @app.route('/messages')
@@ -3311,8 +3497,12 @@ def chat(username):
             conn.commit()
         if request.headers.get('HX-Request'):
             thread = _get_thread(conn, user['id'], partner['id'])
+            msg_reactions = _fetch_reactions_map(
+                conn, 'message', [m['id'] for m in thread], user['id']
+            )
             return render_template(
-                '_messages_thread.html', partner=partner, thread=thread
+                '_messages_thread.html', partner=partner, thread=thread,
+                msg_reactions=msg_reactions,
             )
         return redirect(url_for('chat', username=username))
 
@@ -3334,16 +3524,23 @@ def chat(username):
             return '', 204
         if sig is None and after is not None and latest_id == after:
             return '', 204
+        msg_reactions = _fetch_reactions_map(
+            conn, 'message', [m['id'] for m in thread], user['id']
+        )
         return render_template(
-            '_messages_thread.html', partner=partner, thread=thread
+            '_messages_thread.html', partner=partner, thread=thread,
+            msg_reactions=msg_reactions,
         )
 
     dialogs = _get_dialogs(conn, user['id'])
+    msg_reactions = _fetch_reactions_map(
+        conn, 'message', [m['id'] for m in thread], user['id']
+    )
     return render_template(
         'messages.html', dialogs=dialogs, partner=partner, thread=thread,
         is_chat_blocked=is_chat_blocked, can_dm=can_dm,
+        msg_reactions=msg_reactions,
     )
-
 
 @app.route('/messages/delete/<int:msg_id>', methods=['POST'])
 def delete_message(msg_id):
@@ -3370,12 +3567,20 @@ def delete_message(msg_id):
         'UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ?', (msg_id,)
     )
     conn.execute('DELETE FROM messages WHERE id = ?', (msg_id,))
+    conn.execute(
+        "DELETE FROM reactions WHERE target_type = 'message' AND target_id = ?",
+        (msg_id,),
+    )
     conn.commit()
 
     if request.headers.get('HX-Request'):
         thread = _get_thread(conn, user['id'], partner['id'])
+        msg_reactions = _fetch_reactions_map(
+            conn, 'message', [m['id'] for m in thread], user['id']
+        )
         return render_template(
-            '_messages_thread.html', partner=partner, thread=thread
+            '_messages_thread.html', partner=partner, thread=thread,
+            msg_reactions=msg_reactions,
         )
     return redirect(url_for('chat', username=partner['username']))
 
