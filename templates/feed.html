@@ -21,14 +21,40 @@
 
         {% if current_user %}
         <div class="flex gap-2 bg-white rounded-xl shadow-sm p-2 text-sm">
-            <a href="{{ url_for('feed') }}"
+            <a href="{{ url_for('feed', tag=tag if tag else None) }}"
                class="px-3 py-1.5 rounded-md transition {% if tab == 'all' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}text-gray-600 hover:bg-gray-100{% endif %}">
                 Все новости
             </a>
-            <a href="{{ url_for('feed', tab='friends') }}"
+            <a href="{{ url_for('feed', tab='friends', tag=tag if tag else None) }}"
                class="px-3 py-1.5 rounded-md transition {% if tab == 'friends' %}bg-[#0077FF]/10 text-[#0077FF] font-medium{% else %}text-gray-600 hover:bg-gray-100{% endif %}">
                 Друзья
             </a>
+        </div>
+        {% endif %}
+
+        {% if popular_tags %}
+        <div class="flex items-center gap-1.5 overflow-x-auto py-0.5 text-xs">
+            <span class="text-gray-400 text-[11px] shrink-0 mr-1">Теги:</span>
+            {% for pt in popular_tags %}
+            {% set is_active = (tag == pt) %}
+            <a href="{{ url_for('feed', tag=None if is_active else pt, tab=tab if tab == 'friends' else None) }}"
+               class="px-2.5 py-1 rounded-full border whitespace-nowrap transition font-medium
+                      {% if is_active %}border-[#0077FF] bg-[#0077FF]/10 text-[#0077FF]{% else %}border-gray-200 text-gray-600 hover:border-[#0077FF]/50 hover:text-[#0077FF]{% endif %}">
+                #{{ pt }}
+            </a>
+            {% endfor %}
+        </div>
+        {% endif %}
+        
+        {% if tag %}
+        <div class="flex items-center justify-between bg-white rounded-xl shadow-sm px-4 py-2.5 text-sm border border-gray-200/80">
+            <div class="flex items-center gap-2">
+                <span class="text-xs text-gray-500">Публикации с тегом:</span>
+                <span class="font-bold text-[#0077FF]">#{{ tag }}</span>
+            </div>
+            <a href="{{ url_for('feed', tab=tab if tab == 'friends' else None) }}"
+               class="text-xs text-gray-400 hover:text-red-600 transition"
+               title="Сбросить фильтр">&times; Сбросить</a>
         </div>
         {% endif %}
 
@@ -44,8 +70,10 @@
         <!-- Пагинация ленты: /?page=N -->
         {% if total_pages > 1 %}
         <nav class="flex items-center justify-between bg-white rounded-xl shadow-sm px-4 py-3 text-sm">
+            {% set feed_tab = 'friends' if tab == 'friends' else None %}
+            {% set feed_tag = tag if tag else None %}
             {% if page > 1 %}
-            <a href="{{ url_for('feed', page=page-1, tab='friends' if tab == 'friends' else None) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
+            <a href="{{ url_for('feed', page=page-1, tab=feed_tab, tag=feed_tag) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">&larr; Новее</a>
             {% else %}
             <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">&larr; Новее</span>
             {% endif %}
@@ -53,7 +81,7 @@
             <span class="text-gray-500">Страница {{ page }} из {{ total_pages }}</span>
 
             {% if page < total_pages %}
-            <a href="{{ url_for('feed', page=page+1, tab='friends' if tab == 'friends' else None) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
+            <a href="{{ url_for('feed', page=page+1, tab=feed_tab, tag=feed_tag) }}" class="px-3 py-1.5 rounded-md border border-gray-200 hover:bg-gray-50">Старее &rarr;</a>
             {% else %}
             <span class="px-3 py-1.5 rounded-md border border-gray-100 text-gray-300">Старее &rarr;</span>
             {% endif %}

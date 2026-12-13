@@ -55,17 +55,67 @@
     <!-- Правая колонка: активный чат -->
     <section class="flex flex-col min-h-0 {% if not partner %}hidden md:flex{% endif %}">
         {% if partner %}
-        <header class="px-4 py-2.5 border-b border-gray-100 flex items-center gap-3 shrink-0">
-            <a href="{{ url_for('messages_inbox') }}" class="md:hidden text-sm text-[#0077FF] hover:underline">&larr;</a>
-            {% with av_user=partner, av_size='w-8 h-8 text-xs' %}
-            {% include '_avatar.html' %}
-            {% endwith %}
-            <div class="min-w-0">
-                <a href="{{ url_for('profile', username=partner.username) }}"
-                   class="text-sm font-medium hover:text-[#0077FF] block truncate">{{ partner.full_name }}</a>
-                <span class="text-xs text-gray-400">@{{ partner.username }}</span>
+        <header class="px-4 py-2.5 border-b border-gray-100 flex items-center justify-between gap-3 shrink-0">
+            <div class="flex items-center gap-3 min-w-0">
+                <a href="{{ url_for('messages_inbox') }}" class="md:hidden text-sm text-[#0077FF] hover:underline">&larr;</a>
+                {% with av_user=partner, av_size='w-8 h-8 text-xs' %}
+                {% include '_avatar.html' %}
+                {% endwith %}
+                <div class="min-w-0">
+                    <a href="{{ url_for('profile', username=partner.username) }}"
+                       class="text-sm font-medium hover:text-[#0077FF] block truncate">{{ partner.full_name }}</a>
+                    <span class="text-xs text-gray-400">@{{ partner.username }}</span>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+                <!-- Кнопка вызова поиска по диалогу -->
+                <button type="button"
+                        title="Поиск по диалогу"
+                        onclick="
+                            const bar = document.getElementById('chat-search-bar');
+                            const hidden = bar.classList.toggle('hidden');
+                            if (!hidden) {
+                                const input = bar.querySelector('input');
+                                input.focus();
+                            } else {
+                                bar.querySelector('input').value = '';
+                                htmx.trigger(bar.querySelector('input'), 'search');
+                            }
+                        "
+                        class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 transition">
+                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
+                    </svg>
+                </button>
             </div>
         </header>
+
+        <!-- Полоса живого поиска по диалогу -->
+        <div id="chat-search-bar" class="hidden px-4 py-2 bg-gray-50 border-b border-gray-100 flex items-center gap-2">
+            <div class="relative flex-1">
+                <input type="search" name="q" placeholder="Поиск сообщений в этом чате..." autocomplete="off"
+                       hx-get="{{ url_for('chat', username=partner.username, partial=1) }}"
+                       hx-trigger="input changed delay:250ms, search"
+                       hx-target="#chat-thread"
+                       hx-swap="outerHTML"
+                       class="w-full bg-white border border-gray-200 rounded-lg pl-8 pr-3 py-1 text-xs focus:outline-none focus:border-[#0077FF]">
+                <svg class="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
+                </svg>
+            </div>
+            <button type="button"
+                    onclick="
+                        const bar = document.getElementById('chat-search-bar');
+                        bar.classList.add('hidden');
+                        const input = bar.querySelector('input');
+                        input.value = '';
+                        htmx.ajax('GET', '{{ url_for('chat', username=partner.username, partial=1) }}', {target: '#chat-thread', swap: 'outerHTML'});
+                    "
+                    class="text-xs text-gray-400 hover:text-gray-600 px-1.5 py-1">
+                ✕
+            </button>
+        </div>
 
         <!-- Лента сообщений: flex-col-reverse держит скролл внизу без JS,
              а hx-trigger="every 3s" подтягивает новые сообщения от собеседника. -->

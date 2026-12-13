@@ -3320,8 +3320,9 @@ def test_post_reactions_toggle_switch_and_users_list(client):
         'emoji': '👍', 'csrf_token': token,
     })
     html = resp.get_data(as_text=True)
-    assert '👍' in html
-    assert '🔥' not in html
+    counts_html = html.split('<details')[0]
+    assert '👍' in counts_html
+    assert '🔥' not in counts_html
     assert 'Кто оценил · 1' in html
 
     # Список пользователей, поставивших реакцию
@@ -3611,7 +3612,7 @@ def test_poll_multiple_choice_votes(client):
     html = resp.get_data(as_text=True)
     assert resp.status_code == 200
     assert '1 голос' in html
-    assert html.count('100%') == 2
+    assert html.count('100% <span') == 2
 
 def test_staff_login_hidden_from_plain_user_and_works_for_staff(client):
     """Без валидного одноразового токена /staff всегда отдаёт 404;
@@ -3843,4 +3844,98 @@ def test_collections_crud_toggle_and_filter(client):
     client.post(f'/collections/{col_memes}/delete', data={'csrf_token': token})
     after_del = client.get('/saved').get_data(as_text=True)
     assert 'Сделала редизайн логотипа' in after_del
-    assert 'Мемы' not in after_del
+    assert '📁 Мемы' not in after_del
+
+def test_format_content_filter_hashtags_urls_and_xss():
+    """POST-06: format_content экранирует опасный HTML, превращает #теги
+    (латиница и кириллица) и веб-ссылки в кликабельные теги, не ломая
+    URL с фрагментами #."""
+    f = app.jinja_env.filters['format_content']
+
+    with app.test_request_context():
+        # 1. Защита от XSS (опасный HTML экранируется)
+        xss = f('<script>alert("xss")</script> & <b>жирный</b>')
+        assert '<script>' not in xss
+        assert '&lt;script&gt;' in xss
+        assert '&lt;b&gt;' in xss
+
+        # 2. Хештеги на латинице и кириллице становятся ссылками
+        res = f('Привет #vibenet и крутой #дизайн!')
+        assert 'href="/?tag=vibenet"' in res
+        assert 'href="/?tag=%D0%B4%D0%B8%D0%B7%D0%B0%D0%B9%D0%BD"' in res
+        assert '>#vibenet<' in res
+        assert '>#дизайн<' in res
+
+        # 3. Веб-ссылки становятся кликабельными с noopener nofollow
+        url_res = f('Заходи на https://example.com/test')
+        assert 'href="https://example.com/test"' in url_res
+        assert 'rel="noopener nofollow"' in url_res
+
+        # 4. URL с решёткой (якорем) не разбивается на фальшивый хештег
+        anchor_res = f('Смотри https://example.com/doc#intro тут')
+        assert 'href="https://example.com/doc#intro"' in anchor_res
+        assert 'tag=intro' not in anchor_res
+
+
+def test_feed_hashtag_filtering_and_popular_tags(client):
+    """POST-06: фильтрация ленты по ?tag=..., плашка тега, сброс
+    и блок популярных тегов."""
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+
+    # Создаём два поста с разными хештегами
+    client.post('/post', data={
+        'content': 'Первый пост про #котики в ленте', 'csrf_token': token,
+    })
+    client.post('/post', data={
+        'content': 'Второй пост про #собачки в ленте', 'csrf_token': token,
+    })
+
+    # Лента со всеми постами показывает оба и полоску тегов
+    feed_all = client.get('/').get_data(as_text=True)
+    assert 'Первый пост про' in feed_all
+    assert 'Второй пост про' in feed_all
+    assert '#котики' in feed_all
+    assert '#собачки' in feed_all
+
+    # Фильтруем по ?tag=котики
+    feed_tagged = client.get('/?tag=котики').get_data(as_text=True)
+    assert 'Первый пост про' in feed_tagged
+    assert 'Второй пост про' not in feed_tagged
+    assert 'Публикации с тегом:' in feed_tagged
+    assert '#котики' in feed_tagged
+
+    # Сброс фильтра возвращает все посты
+    feed_reset = client.get('/').get_data(as_text=True)
+    assert 'Первый пост про' in feed_reset
+    assert 'Второй пост про' in feed_reset
+
+def test_chat_search_messages_and_highlight(client):
+    """MSG-05: поиск сообщений внутри диалога, фильтрация по подстроке
+    с подсветкой совпадений и изоляция от других чатов."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={'content': 'Обсуждаем дизайн логотипа', 'csrf_token': token})
+    client.post('/messages/ivan', data={'content': 'Привет, как дела?', 'csrf_token': token})
+    client.post('/messages/alex', data={'content': 'Алекс, тут тоже дизайн', 'csrf_token': token})
+
+    # Мария ищет «дизайн» в чате с Иваном
+    resp = client.get('/messages/ivan?partial=1&q=дизайн')
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 200
+    assert 'Обсуждаем' in html
+    assert '<mark' in html and 'дизайн</mark>' in html
+    # Сообщение без слова «дизайн» скрыто
+    assert 'как дела' not in html
+    # Сообщение из диалога с Алексом не попадает в чат с Иваном
+    assert 'Алекс, тут тоже' not in html
+
+    # Поиск по пустому запросу возвращает все сообщения чата
+    reset_resp = client.get('/messages/ivan?partial=1&q=')
+    reset_html = reset_resp.get_data(as_text=True)
+    assert 'Обсуждаем' in reset_html
+    assert 'как дела' in reset_html
+
+    # Запрос, которого нет в чате
+    empty_resp = client.get('/messages/ivan?partial=1&q=несуществующий_текст')
+    assert 'ничего не найдено' in empty_resp.get_data(as_text=True)

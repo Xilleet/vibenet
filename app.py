@@ -26,6 +26,7 @@ VibeNet — мини-соцсеть на Flask.
 import argparse
 import getpass
 import hashlib
+import html
 import os
 import re
 import secrets
@@ -49,6 +50,7 @@ from flask import (
     session,
     url_for,
 )
+from markupsafe import Markup
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 # Защита от PIL decompression-bomb (DoS): крошечный файл, распаковывающийся
@@ -473,6 +475,59 @@ def inject_csrf():
     return {'csrf_token': lambda: session.get('csrf_token', '')}
 
 
+@app.template_filter('format_content')
+def format_content_filter(text):
+    """Превращает #хештеги и веб-ссылки в кликабельные элементы с защитой от XSS."""
+    if not text:
+        return ''
+
+    # Ищет веб-ссылки (группа 1) или #хештеги (группа 2 на латинице/кириллице)
+    pattern = re.compile(
+        r'(https?://[^\s<>"\'`]+)|(?<!\w)#([a-zA-Z0-9а-яА-ЯёЁ_]{2,40})'
+    )
+    parts = []
+    last_idx = 0
+    for m in pattern.finditer(text):
+        start, end = m.span()
+        if start > last_idx:
+            parts.append(html.escape(text[last_idx:start]))
+
+        url_match, tag_match = m.groups()
+        if url_match:
+            safe_url = html.escape(url_match)
+            parts.append(
+                f'<a href="{safe_url}" target="_blank" rel="noopener nofollow" '
+                f'class="text-[#0077FF] hover:underline break-all">{safe_url}</a>'
+            )
+        elif tag_match:
+            safe_tag = html.escape(tag_match)
+            tag_url = url_for('feed', tag=tag_match.lower())
+            parts.append(
+                f'<a href="{tag_url}" class="text-[#0077FF] hover:underline font-semibold">#{safe_tag}</a>'
+            )
+        last_idx = end
+
+    if last_idx < len(text):
+        parts.append(html.escape(text[last_idx:]))
+
+    return Markup(''.join(parts))
+
+def _extract_recent_tags(conn, limit=6):
+    """Извлекает популярные хештеги из последних публикаций (без N+1 и лишних таблиц)."""
+    rows = conn.execute('''
+        SELECT content FROM posts
+        WHERE in_feed = 1 AND is_hidden = 0 AND content LIKE '%#%'
+        ORDER BY id DESC LIMIT 50
+    ''').fetchall()
+    tag_counts = {}
+    for r in rows:
+        tags = re.findall(r'(?<!\w)#([a-zA-Z0-9а-яА-ЯёЁ_]{2,40})', r['content'] or '')
+        for t in set(tags):
+            tl = t.lower()
+            tag_counts[tl] = tag_counts.get(tl, 0) + 1
+    sorted_tags = sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)
+    return [t[0] for t in sorted_tags[:limit]]
+
 @app.template_filter('plural')
 def plural_filter(n, one, few, many):
     """Русская плюрализация: {{ n | plural('друг', 'друга', 'друзей') }}.
@@ -804,6 +859,8 @@ def feed():
     if not viewer or tab != 'friends':
         tab = 'all'
 
+    tag = request.args.get('tag', '').strip().lstrip('#').lower()
+
     block_sql = ''
     block_params = ()
     if viewer_id:
@@ -830,8 +887,14 @@ def feed():
         '''
         mute_params = (viewer_id,)
 
-    hide_sql = f'{block_sql} {mute_sql}'
-    hide_params = (*block_params, *mute_params)
+    tag_sql = ''
+    tag_params = ()
+    if tag:
+        tag_sql = " AND ci_lower(posts.content) LIKE ? ESCAPE '!' "
+        tag_params = (_like_pattern(f'#{tag}'),)
+
+    hide_sql = f'{block_sql} {mute_sql} {tag_sql}'
+    hide_params = (*block_params, *mute_params, *tag_params)
 
     if tab == 'friends':
         where_sql = f'''
@@ -879,9 +942,11 @@ def feed():
         conn, 'post', [p['id'] for p in posts], viewer_id
     )
     polls_map = _fetch_polls_map(conn, [p['id'] for p in posts], viewer_id)
+    popular_tags = _extract_recent_tags(conn)
     return render_template(
         'feed.html', posts=posts, page=page, total_pages=total_pages, tab=tab,
-        reactions_map=reactions_map, polls_map=polls_map,
+        tag=tag, popular_tags=popular_tags, reactions_map=reactions_map,
+        polls_map=polls_map,
     )
 
 def _avatar_classes_for_shape(shape):
@@ -4028,9 +4093,15 @@ def _get_dialogs(conn, user_id):
         ORDER BY m.id DESC
     ''', (user_id, user_id, user_id, user_id, user_id)).fetchall()
 
-def _get_thread(conn, user_id, partner_id):
-    """Последние 100 сообщений в диалоге с подтянутой цитатой ответа."""
-    return conn.execute('''
+def _get_thread(conn, user_id, partner_id, search_q=None):
+    """Сообщения диалога с подтянутой цитатой (с поддержкой поиска по тексту)."""
+    search_sql = ''
+    search_params = ()
+    if search_q:
+        search_sql = "AND ci_lower(m.content) LIKE ? ESCAPE '!' "
+        search_params = (_like_pattern(search_q),)
+
+    return conn.execute(f'''
         SELECT m.*,
                u.username, u.full_name,
                r.content AS reply_content,
@@ -4039,11 +4110,29 @@ def _get_thread(conn, user_id, partner_id):
         JOIN users u ON m.sender_id = u.id
         LEFT JOIN messages r ON m.reply_to_id = r.id
         LEFT JOIN users ru ON r.sender_id = ru.id
-        WHERE (m.sender_id = ? AND m.receiver_id = ?)
-           OR (m.sender_id = ? AND m.receiver_id = ?)
+        WHERE ((m.sender_id = ? AND m.receiver_id = ?)
+           OR (m.sender_id = ? AND m.receiver_id = ?))
+           {search_sql}
         ORDER BY m.id DESC
         LIMIT 100
-    ''', (user_id, partner_id, partner_id, user_id)).fetchall()
+    ''', (user_id, partner_id, partner_id, user_id, *search_params)).fetchall()
+
+
+@app.template_filter('highlight')
+def highlight_filter(text, query):
+    """Подсвечивает совпадение поиска внутри текста сообщения (безопасно для HTML)."""
+    if not text:
+        return ''
+    if not query:
+        return text
+    escaped_text = html.escape(str(text))
+    escaped_query = html.escape(query.strip())
+    pattern = re.compile(re.escape(escaped_query), re.IGNORECASE)
+    highlighted = pattern.sub(
+        lambda m: f'<mark class="bg-amber-200 dark:bg-amber-500/40 text-inherit rounded px-0.5">{m.group(0)}</mark>',
+        escaped_text,
+    )
+    return Markup(highlighted)
 
 
 @app.template_filter('thread_sig')
@@ -4156,7 +4245,9 @@ def chat(username):
     )
     conn.commit()
 
-    thread = _get_thread(conn, user['id'], partner['id'])
+    search_q = request.args.get('q', '').strip()
+    thread = _get_thread(conn, user['id'], partner['id'], search_q=search_q)
+
     if request.args.get('partial') == '1':
         latest_id = thread[0]['id'] if thread else 0
         current_sig = _thread_sig(thread)
@@ -4172,7 +4263,7 @@ def chat(username):
         )
         return render_template(
             '_messages_thread.html', partner=partner, thread=thread,
-            msg_reactions=msg_reactions,
+            msg_reactions=msg_reactions, search_q=search_q,
         )
 
     dialogs = _get_dialogs(conn, user['id'])
@@ -4182,7 +4273,7 @@ def chat(username):
     return render_template(
         'messages.html', dialogs=dialogs, partner=partner, thread=thread,
         is_chat_blocked=is_chat_blocked, can_dm=can_dm,
-        msg_reactions=msg_reactions,
+        msg_reactions=msg_reactions, search_q=search_q,
     )
 
 @app.route('/messages/edit/<int:msg_id>', methods=['GET', 'POST'])

@@ -30,8 +30,7 @@
                     {% endif %}
                 </div>
                 <p id="saved-count" class="text-xs text-gray-500 mt-0.5">
-                    {{ total }} {{ total|plural('запись', 'записи', 'записей') }}
-                    {% if active_collection %}в этой папке{% else %}в закладках{% endif %}
+                    {{ total }} {{ total|plural('запись', 'записи', 'записей') }} {% if active_collection %}в этой папке{% else %}в закладках{% endif %}
                 </p>
             </div>
 

@@ -1,5 +1,5 @@
 {% if post.content %}
-<p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content }}</p>
+<p class="text-sm leading-relaxed whitespace-pre-wrap">{{ post.content | format_content }}</p>
 {% endif %}
 {% if post.image_path %}
 {# Клик по картинке поста открывает глобальный просмотрщик (диалог

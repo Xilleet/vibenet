@@ -2,9 +2,11 @@
    иначе при расхождении sig поллинг перестанет отдавать 204 и будет дёргать DOM каждые 3с. #}
 {% set thread_sig = thread | thread_sig %}
 <div id="chat-thread"
+     {% if not search_q %}
      hx-get="{{ url_for('chat', username=partner.username, partial=1, sig=thread_sig) }}"
      hx-trigger="every 3s"
      hx-swap="outerHTML"
+     {% endif %}
      class="flex-1 overflow-y-auto p-4 flex flex-col-reverse gap-2">
 {% for m in thread %}
     {% set mine = (m.sender_id == current_user['id']) %}
@@ -20,7 +22,7 @@
             {% endif %}
 
             <div id="msg-body-{{ m.id }}">
-                <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content }}</p>
+                <p class="whitespace-pre-wrap break-words leading-snug">{{ m.content | highlight(search_q) }}</p>
             </div>
 
             <div class="text-[10px] mt-1 flex items-center {% if mine %}justify-end text-white/75{% else %}justify-start text-gray-400{% endif %}">
@@ -104,7 +106,11 @@
     {% endif %}
 {% else %}
     <p class="my-auto text-center text-xs text-gray-400">
+        {% if search_q %}
+        По запросу «{{ search_q }}» ничего не найдено.
+        {% else %}
         Сообщений пока нет — напишите первым!
+        {% endif %}
     </p>
 {% endfor %}
 </div>
