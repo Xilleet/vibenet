@@ -27,11 +27,11 @@
         </div>
 
         {% if request.args.get('done') == 'closed' %}
-        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 rounded-lg px-3 py-2">
+        <p class="mt-4 text-sm text-emerald-700 bg-emerald-50/70 border border-emerald-100 dark:text-emerald-300 dark:bg-emerald-950/40 dark:border-emerald-800/50 rounded-lg px-3 py-2">
             Жалоба закрыта.
         </p>
         {% elif request.args.get('done') == 'already-closed' %}
-        <p class="mt-4 text-sm text-amber-700 bg-amber-50/70 border border-amber-100 rounded-lg px-3 py-2">
+        <p class="mt-4 text-sm text-amber-700 bg-amber-50/70 border border-amber-100 dark:text-amber-300 dark:bg-amber-950/40 dark:border-amber-800/50 rounded-lg px-3 py-2">
             Жалоба уже была закрыта — повторное действие не требуется.
         </p>
         {% endif %}
@@ -100,9 +100,9 @@
                         </td>
                         <td class="py-3 pr-4">
                             {% if r.status == 'open' %}
-                            <span class="inline-flex items-center text-xs font-medium text-amber-700 bg-amber-50 rounded-full px-2 py-0.5">открыта</span>
+                            <span class="inline-flex items-center text-xs font-medium text-amber-700 bg-amber-50 rounded-full dark:text-amber-300 dark:bg-amber-500/15 px-2 py-0.5">открыта</span>
                             {% elif r.status == 'reviewed' %}
-                            <span class="inline-flex items-center text-xs font-medium text-emerald-700 bg-emerald-50 rounded-full px-2 py-0.5">принята</span>
+                            <span class="inline-flex items-center text-xs font-medium text-emerald-700 bg-emerald-50 rounded-full dark:text-emerald-300 dark:bg-emerald-500/15 px-2 py-0.5">принята</span>
                             {% elif r.status == 'dismissed' %}
                             <span class="inline-flex items-center text-xs font-medium text-gray-500 bg-gray-100 rounded-full px-2 py-0.5">отклонена</span>
                             {% endif %}

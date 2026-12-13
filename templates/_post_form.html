@@ -6,7 +6,7 @@
     {% endif %}
 
     {% for msg in get_flashed_messages() %}
-    <div class="bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg px-3 py-2 mb-3">
+    <div class="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-red-700 dark:text-red-300 text-xs rounded-lg px-3 py-2 mb-3">
         {{ msg }}
     </div>
     {% endfor %}

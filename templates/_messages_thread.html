@@ -13,7 +13,7 @@
                     {% if mine %}md:min-w-[168px] bg-[#0077FF] text-white rounded-br-sm{% else %}md:min-w-[116px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
             {% if m.reply_to_id and m.reply_content is not none %}
             <div class="mb-1.5 pl-2 border-l-2 text-xs rounded-r py-0.5 pr-1.5
-                        {% if mine %}border-white/70 bg-white/15 text-white/95{% else %}border-[#0077FF] bg-white/80 text-gray-600{% endif %}">
+                        {% if mine %}border-white/70 bg-white/15 text-white/95{% else %}border-[#0077FF] bg-black/5 dark:bg-white/10 text-gray-700{% endif %}">
                 <div class="font-medium truncate">{{ m.reply_author }}</div>
                 <div class="truncate opacity-85">{{ m.reply_content }}</div>
             </div>

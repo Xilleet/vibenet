@@ -93,6 +93,7 @@
         [data-theme="dark"] .bg-white {
             background-color: var(--color-surface) !important;
         }
+        [data-theme="dark"] .border-gray-300,
         [data-theme="dark"] .border-gray-200,
         [data-theme="dark"] .border-gray-200\/80,
         [data-theme="dark"] .border-gray-200\/70,
@@ -100,7 +101,8 @@
         [data-theme="dark"] .divide-gray-100 > :not([hidden]) ~ :not([hidden]) {
             border-color: var(--color-border) !important;
         }
-        [data-theme="dark"] .text-gray-900 {
+        [data-theme="dark"] .text-gray-900,
+        [data-theme="dark"] .text-gray-800 {
             color: var(--color-text) !important;
         }
         [data-theme="dark"] .text-gray-700,
@@ -110,6 +112,9 @@
         [data-theme="dark"] .text-gray-500,
         [data-theme="dark"] .text-gray-400 {
             color: var(--color-text-muted) !important;
+        }
+        [data-theme="dark"] .text-gray-300 {
+            color: #4a4a5e !important;
         }
         [data-theme="dark"] .bg-gray-50,
         [data-theme="dark"] .bg-gray-100 {
@@ -121,7 +126,8 @@
             background-color: var(--color-surface-hover) !important;
         }
         [data-theme="dark"] input,
-        [data-theme="dark"] textarea {
+        [data-theme="dark"] textarea,
+        [data-theme="dark"] select {
             background-color: var(--color-surface) !important;
             color: var(--color-text) !important;
             border-color: var(--color-border) !important;
@@ -232,7 +238,7 @@
                 </form>
                 {% else %}
                 <a href="{{ url_for('login') }}" class="hover:underline">Войти</a>
-                <a href="{{ url_for('register') }}" class="bg-white text-[#0077FF] px-3 py-1 rounded-md hover:bg-white/90">Регистрация</a>
+                <a href="{{ url_for('register') }}" class="bg-[#0077FF] hover:bg-[#0066DD] text-white px-3 py-1 rounded-md transition">Регистрация</a>
                 {% endif %}
 
                 <!-- Переключатель темы (Light / Dark) -->

@@ -72,7 +72,7 @@
         {% include '_messages_thread.html' %}
 
         {% if is_chat_blocked %}
-        <div class="p-3 border-t border-gray-100 text-center text-xs text-red-500 bg-red-50/50">
+        <div class="p-3 border-t border-gray-100 text-center text-xs text-red-500 bg-red-50/50 dark:bg-red-950/30 dark:text-red-300">
             Общение невозможно: один из собеседников ограничен в доступе.
         </div>
         {% elif not can_dm %}
