@@ -1,0 +1,32 @@
+<div id="chat-pinned-banner" {% if oob %}hx-swap-oob="outerHTML"{% endif %}>
+    {% if pinned_msg %}
+    <div class="px-4 py-2 bg-gray-50 border-b border-gray-100 flex items-center justify-between gap-3 shrink-0 text-xs">
+        <button type="button"
+                onclick="
+                    const el = document.getElementById('msg-{{ pinned_msg.id }}');
+                    if (el) {
+                        el.scrollIntoView({behavior: 'smooth', block: 'center'});
+                        el.classList.add('ring-2', 'ring-[#0077FF]/40', 'rounded-2xl');
+                        setTimeout(() => el.classList.remove('ring-2', 'ring-[#0077FF]/40', 'rounded-2xl'), 1200);
+                    }
+                "
+                class="min-w-0 flex-1 text-left border-l-2 border-[#0077FF] pl-2.5 hover:opacity-80 transition">
+            <div class="text-[11px] font-semibold text-[#0077FF] truncate">
+                📌 Закреплено · {{ pinned_msg.sender_full_name }}
+            </div>
+            <div class="text-gray-600 truncate">{{ pinned_msg.content }}</div>
+        </button>
+        {% if not is_chat_blocked %}
+        <button type="button"
+                title="Открепить сообщение"
+                hx-post="{{ url_for('pin_message', msg_id=pinned_msg.id) }}"
+                hx-target="#chat-thread"
+                hx-swap="outerHTML"
+                hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                class="text-gray-400 hover:text-gray-700 text-base leading-none px-1.5 py-0.5 shrink-0 transition">
+            &times;
+        </button>
+        {% endif %}
+    </div>
+    {% endif %}
+</div>

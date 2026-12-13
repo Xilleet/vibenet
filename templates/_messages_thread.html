@@ -1,6 +1,6 @@
 {# Сигнатуру считаем строго через фильтр thread_sig в app.py,
    иначе при расхождении sig поллинг перестанет отдавать 204 и будет дёргать DOM каждые 3с. #}
-{% set thread_sig = thread | thread_sig %}
+{% set thread_sig = thread | thread_sig(pinned_msg.id if pinned_msg else 0) %}
 <div id="chat-thread"
      {% if not search_q %}
      hx-get="{{ url_for('chat', username=partner.username, partial=1, sig=thread_sig) }}"
@@ -10,9 +10,9 @@
      class="flex-1 overflow-y-auto p-4 flex flex-col-reverse gap-2">
 {% for m in thread %}
     {% set mine = (m.sender_id == current_user['id']) %}
-    <div class="group max-w-[78%] {% if mine %}ml-auto{% else %}mr-auto{% endif %}">
+    <div id="msg-{{ m.id }}" class="group max-w-[78%] {% if mine %}ml-auto{% else %}mr-auto{% endif %}">
         <div class="rounded-2xl px-3.5 py-2 text-sm
-                    {% if mine %}md:min-w-[168px] bg-[#0077FF] dark:bg-[#245799] text-white rounded-br-sm{% else %}md:min-w-[116px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
+                    {% if mine %}md:min-w-[220px] bg-[#0077FF] dark:bg-[#245799] text-white rounded-br-sm{% else %}md:min-w-[168px] bg-gray-100 text-gray-900 rounded-bl-sm{% endif %}">
             {% if m.reply_to_id and m.reply_content is not none %}
             <div class="mb-1.5 pl-2 border-l-2 text-xs rounded-r py-0.5 pr-1.5
                         {% if mine %}border-white/70 bg-white/15 text-white/95{% else %}border-[#0077FF] bg-black/5 dark:bg-white/10 text-gray-700{% endif %}">
@@ -66,6 +66,14 @@
                                 class="hover:underline">
                             Ответить
                         </button>
+                        <button type="button"
+                                hx-post="{{ url_for('pin_message', msg_id=m.id) }}"
+                                hx-target="#chat-thread"
+                                hx-swap="outerHTML"
+                                hx-vals='{"csrf_token": "{{ csrf_token() }}"}'
+                                class="hover:underline">
+                            {{ 'Открепить' if pinned_msg and pinned_msg.id == m.id else 'Закрепить' }}
+                        </button>
                         {% if mine %}
                         <button type="button"
                                 hx-get="{{ url_for('edit_message', msg_id=m.id) }}"
@@ -114,3 +122,8 @@
     </p>
 {% endfor %}
 </div>
+{% if oob_pin %}
+{% with oob=True %}
+{% include '_chat_pinned_banner.html' %}
+{% endwith %}
+{% endif %}

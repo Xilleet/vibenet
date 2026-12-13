@@ -1,3 +1,4 @@
+{% from '_icons.html' import icon %}
 <article id="post-{{ post.id }}" class="bg-white rounded-xl shadow-sm p-4 htmx-fade">
 {% if post.is_hidden and is_moderator %}
 <div class="mb-2 text-[11px] font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 rounded-lg px-2.5 py-1">
@@ -5,10 +6,11 @@
 </div>
 {% endif %}
 {% if on_profile_wall and pinned_post_id == post.id %}
- <div class="mb-2 flex items-center gap-1 text-[11px] font-medium text-[#0077FF]">
-     <span>&#128204; Закреплённая запись</span>
- </div>
- {% endif %}
+<div class="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[#5548cf] dark:text-[#8b80f0]">
+    {{ icon('pin', 'w-3.5 h-3.5', brand=True) }}
+    <span>Закреплённая запись</span>
+</div>
+{% endif %}
     <header class="flex items-start justify-between gap-3 mb-3">
         <div class="flex items-center gap-3">
             {% with av_user=post, av_size='w-10 h-10 text-sm' %}

@@ -1,3 +1,4 @@
+{% from '_icons.html' import icon %}
 {% extends 'base.html' %}
 
 {% block title %}{% if partner %}{{ partner.full_name }} · Мессенджер{% else %}Мессенджер{% endif %} · VibeNet{% endblock %}
@@ -84,9 +85,7 @@
                             }
                         "
                         class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 transition">
-                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
-                    </svg>
+                    {{ icon('search', 'w-4 h-4') }}
                 </button>
             </div>
         </header>
@@ -100,9 +99,7 @@
                        hx-target="#chat-thread"
                        hx-swap="outerHTML"
                        class="w-full bg-white border border-gray-200 rounded-lg pl-8 pr-3 py-1 text-xs focus:outline-none focus:border-[#0077FF]">
-                <svg class="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
-                </svg>
+                {{ icon('search', 'w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2') }}
             </div>
             <button type="button"
                     onclick="
@@ -116,6 +113,9 @@
                 ✕
             </button>
         </div>
+
+        <!-- Закреплённое сообщение диалога -->
+        {% include '_chat_pinned_banner.html' %}
 
         <!-- Лента сообщений: flex-col-reverse держит скролл внизу без JS,
              а hx-trigger="every 3s" подтягивает новые сообщения от собеседника. -->

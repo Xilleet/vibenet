@@ -84,6 +84,7 @@ ENDPOINT_GROUPS = {
     'toggle_mute': 'write',
     'chat': 'messages',
     'edit_message': 'messages',
+    'pin_message': 'messages',
     'report': 'write',
 }
 

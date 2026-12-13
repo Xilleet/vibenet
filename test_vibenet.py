@@ -4017,3 +4017,118 @@ def test_migrations_034_idempotent(client):
     col = next((c for c in cols if c[1] == 'post_type'), None)
     assert col is not None
     assert col[3] == 1
+
+def test_pin_message_toggle_permissions_polling_and_cascade(client):
+    """MSG-06: закрепление/переключение/открепление сообщения в чате,
+    права (403 посторонним и при блокировке), живое обновление через thread_sig,
+    обновление текста при редактировании и очистка при удалении сообщения."""
+    import re
+
+    # Мария отправляет два сообщения Ивану
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={'content': 'Первое важное', 'csrf_token': token})
+    client.post('/messages/ivan', data={'content': 'Второе ещё важнее', 'csrf_token': token})
+
+    conn = db.connect_db()
+    msgs = conn.execute(
+        'SELECT id, content FROM messages ORDER BY id ASC'
+    ).fetchall()
+    conn.close()
+    m1_id, m2_id = msgs[0]['id'], msgs[1]['id']
+
+    # Алексей (третье лицо) не может закрепить сообщение из чужого чата -> 403
+    login(client, 'alex', 'alex123')
+    token = csrf(client)
+    assert client.post(f'/messages/pin/{m1_id}', data={'csrf_token': token}).status_code == 403
+    assert client.post('/messages/pin/99999', data={'csrf_token': token}).status_code == 404
+
+    # Иван открывает диалог и запоминает sig до закрепления
+    login(client, 'ivan', 'ivan123')
+    ivan_html = client.get('/messages/maria').get_data(as_text=True)
+    assert '📌 Закреплено' not in ivan_html
+    sig_before = re.search(r'sig=([0-9-]+)', ivan_html).group(1)
+    assert client.get(f'/messages/maria?partial=1&sig={sig_before}').status_code == 204
+
+    # Мария закрепляет первое сообщение -> баннер появляется с hx-swap-oob
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    pin1 = client.post(f'/messages/pin/{m1_id}', data={
+        'csrf_token': token,
+    }, headers={'HX-Request': 'true'}).get_data(as_text=True)
+    assert '📌 Закреплено · Мария Сидорова' in pin1
+    assert 'Первое важное' in pin1
+    assert 'Открепить' in pin1
+
+    # Поллинг Ивана со старым sig ловит закреп (200) и получает OOB-баннер
+    login(client, 'ivan', 'ivan123')
+    poll1 = client.get(f'/messages/maria?partial=1&sig={sig_before}')
+    assert poll1.status_code == 200
+    poll1_html = poll1.get_data(as_text=True)
+    assert '📌 Закреплено · Мария Сидорова' in poll1_html
+    sig_after_pin1 = re.search(r'sig=([0-9-]+)', poll1_html).group(1)
+    assert sig_after_pin1 != sig_before
+    assert client.get(f'/messages/maria?partial=1&sig={sig_after_pin1}').status_code == 204
+
+    # Иван переключает закреп на второе сообщение (в БД остаётся одна запись на диалог)
+    token = csrf(client)
+    pin2 = client.post(f'/messages/pin/{m2_id}', data={
+        'csrf_token': token,
+    }, headers={'HX-Request': 'true'}).get_data(as_text=True)
+    assert 'Второе ещё важнее' in pin2
+
+    conn = db.connect_db()
+    pin_count = conn.execute('SELECT COUNT(*) FROM pinned_messages').fetchone()[0]
+    conn.close()
+    assert pin_count == 1
+
+    # Мария редактирует закреплённое второе сообщение -> текст в баннере обновляется
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    edited = client.post(f'/messages/edit/{m2_id}', data={
+        'content': 'Второе отредактированное', 'csrf_token': token,
+    }, headers={'HX-Request': 'true'}).get_data(as_text=True)
+    assert '📌 Закреплено' in edited
+    assert 'Второе отредактированное' in edited
+
+    # Удаление закреплённого сообщения чисто сносит запись из pinned_messages (без FK-ошибки)
+    del_resp = client.post(f'/messages/delete/{m2_id}', data={
+        'csrf_token': token,
+    }, headers={'HX-Request': 'true'})
+    assert del_resp.status_code == 200
+    assert '📌 Закреплено' not in del_resp.get_data(as_text=True)
+
+    # Повторный клик по уже закреплённому m1 открепляет его (toggle)
+    client.post(f'/messages/pin/{m1_id}', data={'csrf_token': token}, headers={'HX-Request': 'true'})
+    unpin = client.post(f'/messages/pin/{m1_id}', data={
+        'csrf_token': token,
+    }, headers={'HX-Request': 'true'}).get_data(as_text=True)
+    assert '📌 Закреплено' not in unpin
+
+
+def test_pin_message_blocked_returns_403(client):
+    """После блокировки собеседника закреплять сообщения в диалоге нельзя (403)."""
+    login(client, 'maria', 'maria123')
+    token = csrf(client)
+    client.post('/messages/ivan', data={'content': 'Привет', 'csrf_token': token})
+
+    conn = db.connect_db()
+    msg_id = conn.execute('SELECT id FROM messages ORDER BY id DESC LIMIT 1').fetchone()['id']
+    conn.close()
+
+    login(client, 'ivan', 'ivan123')
+    token = csrf(client)
+    client.post('/block/maria', data={'csrf_token': token})
+
+    assert client.post(f'/messages/pin/{msg_id}', data={'csrf_token': token}).status_code == 403
+
+
+def test_migrations_035_idempotent(client):
+    """Повторный migrate.run() не ломает таблицу pinned_messages."""
+    migrate.run()
+    conn = db.connect_db()
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='pinned_messages'"
+    ).fetchone()
+    conn.close()
+    assert row is not None

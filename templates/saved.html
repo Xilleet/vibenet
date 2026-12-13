@@ -1,3 +1,4 @@
+{% from '_icons.html' import icon %}
 {% extends 'base.html' %}
 
 {% block title %}
@@ -22,7 +23,7 @@
                        class="text-xs text-gray-400 hover:text-[#0077FF] transition">&larr; Все</a>
                     <span class="text-xs text-gray-300">/</span>
                     <h1 class="text-xl font-bold flex items-center gap-1.5">
-                        <span>📁</span>
+                        {{ icon('folder', 'w-5 h-5 text-amber-500') }}
                         <span>{{ active_collection.title }}</span>
                     </h1>
                     {% else %}
@@ -69,7 +70,7 @@
             <a href="{{ url_for('saved_posts_list', collection=c.id) }}"
                class="px-3 py-1.5 rounded-lg border whitespace-nowrap transition flex items-center gap-1.5
                       {% if is_cur %}border-[#0077FF] bg-[#0077FF]/10 text-[#0077FF] font-semibold{% else %}border-gray-200 text-gray-700 hover:bg-gray-50{% endif %}">
-                <span>📁 {{ c.title }}</span>
+                {{ icon('folder', 'w-3.5 h-3.5 text-amber-500') }}<span>{{ c.title }}</span>
                 <span class="text-gray-400 font-normal">({{ c.posts_count }})</span>
             </a>
             {% endfor %}

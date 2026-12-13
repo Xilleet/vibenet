@@ -1,10 +1,11 @@
+{% from '_icons.html' import icon %}
 {% set ptype = post.post_type or 'post' %}
 {% set ptype_meta = post_types.get(ptype) %}
 {% if ptype != 'post' and ptype_meta %}
 <div class="mb-2">
     <a href="{{ url_for('feed', type=ptype) }}"
        class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:opacity-85 {{ ptype_meta.badge_class }}">
-        <span>{{ ptype_meta.icon }}</span>
+        {{ icon(ptype, 'w-3.5 h-3.5') }}
         <span>{{ ptype_meta.short }}</span>
     </a>
 </div>

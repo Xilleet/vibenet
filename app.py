@@ -4119,6 +4119,22 @@ def notifications_list():
 # Мессенджер (личные сообщения)
 # ---------------------------------------------------------------------------
 
+def _dialog_pair(user_a_id, user_b_id):
+    return (min(user_a_id, user_b_id), max(user_a_id, user_b_id))
+
+
+def _get_pinned_message(conn, user_a_id, user_b_id):
+    """Возвращает закреплённое сообщение диалога или None."""
+    u_a, u_b = _dialog_pair(user_a_id, user_b_id)
+    return conn.execute('''
+        SELECT pm.message_id AS id, pm.pinned_by_id, pm.pinned_at,
+               m.content, m.sender_id, u.full_name AS sender_full_name
+        FROM pinned_messages pm
+        JOIN messages m ON m.id = pm.message_id
+        JOIN users u ON u.id = m.sender_id
+        WHERE pm.user_a_id = ? AND pm.user_b_id = ?
+    ''', (u_a, u_b)).fetchone()
+
 def _get_dialogs(conn, user_id):
     """Список всех диалогов пользователя, отсортированный по свежести."""
     return conn.execute('''
@@ -4186,7 +4202,7 @@ def highlight_filter(text, query):
 
 
 @app.template_filter('thread_sig')
-def _thread_sig(thread):
+def _thread_sig(thread, pinned_id=0):
     """Единая сигнатура диалога (len-latest_id-read_count-rx_sig) для chat() и _messages_thread.html.
 
     ВАЖНО: не дублировать расчёт в Jinja (например через selectattr на sqlite3.Row)!
@@ -4217,7 +4233,7 @@ def _thread_sig(thread):
         )
         if edits:
             edit_sig = zlib.crc32(edits.encode('utf-8'))
-    return f'{len(thread)}-{latest_id}-{read_count}-{rx_sig}-{edit_sig}'
+    return f'{len(thread)}-{latest_id}-{read_count}-{rx_sig}-{edit_sig}-{pinned_id or 0}'
 
 
 @app.route('/messages')
@@ -4279,12 +4295,14 @@ def chat(username):
             conn.commit()
         if request.headers.get('HX-Request'):
             thread = _get_thread(conn, user['id'], partner['id'])
+            pinned_msg = _get_pinned_message(conn, user['id'], partner['id'])
             msg_reactions = _fetch_reactions_map(
                 conn, 'message', [m['id'] for m in thread], user['id']
             )
             return render_template(
                 '_messages_thread.html', partner=partner, thread=thread,
-                msg_reactions=msg_reactions,
+                msg_reactions=msg_reactions, pinned_msg=pinned_msg,
+                is_chat_blocked=is_chat_blocked, oob_pin=True,
             )
         return redirect(url_for('chat', username=username))
 
@@ -4297,10 +4315,11 @@ def chat(username):
 
     search_q = request.args.get('q', '').strip()
     thread = _get_thread(conn, user['id'], partner['id'], search_q=search_q)
+    pinned_msg = _get_pinned_message(conn, user['id'], partner['id'])
 
     if request.args.get('partial') == '1':
         latest_id = thread[0]['id'] if thread else 0
-        current_sig = _thread_sig(thread)
+        current_sig = _thread_sig(thread, pinned_msg['id'] if pinned_msg else 0)
         sig = request.args.get('sig')
         after = request.args.get('after', type=int)
 
@@ -4314,6 +4333,8 @@ def chat(username):
         return render_template(
             '_messages_thread.html', partner=partner, thread=thread,
             msg_reactions=msg_reactions, search_q=search_q,
+            pinned_msg=pinned_msg, is_chat_blocked=is_chat_blocked,
+            oob_pin=True,
         )
 
     dialogs = _get_dialogs(conn, user['id'])
@@ -4324,6 +4345,7 @@ def chat(username):
         'messages.html', dialogs=dialogs, partner=partner, thread=thread,
         is_chat_blocked=is_chat_blocked, can_dm=can_dm,
         msg_reactions=msg_reactions, search_q=search_q,
+        pinned_msg=pinned_msg,
     )
 
 @app.route('/messages/edit/<int:msg_id>', methods=['GET', 'POST'])
@@ -4378,12 +4400,14 @@ def edit_message(msg_id):
 
     if request.headers.get('HX-Request'):
         thread = _get_thread(conn, user['id'], partner['id'])
+        pinned_msg = _get_pinned_message(conn, user['id'], partner['id'])
         msg_reactions = _fetch_reactions_map(
             conn, 'message', [m['id'] for m in thread], user['id']
         )
         return render_template(
             '_messages_thread.html', partner=partner, thread=thread,
-            msg_reactions=msg_reactions,
+            msg_reactions=msg_reactions, pinned_msg=pinned_msg,
+            is_chat_blocked=False, oob_pin=True,
         )
     return redirect(url_for('chat', username=partner['username']))
 
@@ -4408,6 +4432,7 @@ def delete_message(msg_id):
         'SELECT * FROM users WHERE id = ?', (msg['receiver_id'],)
     ).fetchone()
 
+    conn.execute('DELETE FROM pinned_messages WHERE message_id = ?', (msg_id,))
     conn.execute(
         'UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ?', (msg_id,)
     )
@@ -4420,12 +4445,81 @@ def delete_message(msg_id):
 
     if request.headers.get('HX-Request'):
         thread = _get_thread(conn, user['id'], partner['id'])
+        pinned_msg = _get_pinned_message(conn, user['id'], partner['id'])
         msg_reactions = _fetch_reactions_map(
             conn, 'message', [m['id'] for m in thread], user['id']
         )
         return render_template(
             '_messages_thread.html', partner=partner, thread=thread,
-            msg_reactions=msg_reactions,
+            msg_reactions=msg_reactions, pinned_msg=pinned_msg,
+            is_chat_blocked=is_blocked(conn, user['id'], partner['id']),
+            oob_pin=True,
+        )
+    return redirect(url_for('chat', username=partner['username']))
+
+
+@app.route('/messages/pin/<int:msg_id>', methods=['POST'])
+def pin_message(msg_id):
+    """Закрепляет или открепляет сообщение в диалоге 1-на-1 (HTMX / PRG)."""
+    user = current_user()
+    if not user:
+        return redirect(url_for('login'))
+
+    conn = get_db()
+    msg = conn.execute(
+        'SELECT id, sender_id, receiver_id FROM messages WHERE id = ?',
+        (msg_id,),
+    ).fetchone()
+    if not msg:
+        abort(404)
+    if user['id'] not in (msg['sender_id'], msg['receiver_id']):
+        abort(403)
+    if is_blocked(conn, msg['sender_id'], msg['receiver_id']):
+        abort(403)
+
+    partner_id = (
+        msg['receiver_id'] if msg['sender_id'] == user['id'] else msg['sender_id']
+    )
+    partner = conn.execute(
+        'SELECT * FROM users WHERE id = ?', (partner_id,)
+    ).fetchone()
+    u_a, u_b = _dialog_pair(user['id'], partner_id)
+
+    existing = conn.execute(
+        'SELECT id, message_id FROM pinned_messages '
+        'WHERE user_a_id = ? AND user_b_id = ?',
+        (u_a, u_b),
+    ).fetchone()
+
+    now = datetime.now().isoformat(timespec='seconds')
+    if existing and existing['message_id'] == msg_id:
+        conn.execute('DELETE FROM pinned_messages WHERE id = ?', (existing['id'],))
+    elif existing:
+        conn.execute(
+            'UPDATE pinned_messages '
+            'SET message_id = ?, pinned_by_id = ?, pinned_at = ? '
+            'WHERE id = ?',
+            (msg_id, user['id'], now, existing['id']),
+        )
+    else:
+        conn.execute(
+            'INSERT INTO pinned_messages '
+            '(user_a_id, user_b_id, message_id, pinned_by_id, pinned_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (u_a, u_b, msg_id, user['id'], now),
+        )
+    conn.commit()
+
+    if request.headers.get('HX-Request'):
+        thread = _get_thread(conn, user['id'], partner_id)
+        pinned_msg = _get_pinned_message(conn, user['id'], partner_id)
+        msg_reactions = _fetch_reactions_map(
+            conn, 'message', [m['id'] for m in thread], user['id']
+        )
+        return render_template(
+            '_messages_thread.html', partner=partner, thread=thread,
+            msg_reactions=msg_reactions, pinned_msg=pinned_msg,
+            is_chat_blocked=False, oob_pin=True,
         )
     return redirect(url_for('chat', username=partner['username']))
 
